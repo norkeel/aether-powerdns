@@ -38,6 +38,10 @@ var mlkemGroups = map[string]bool{
 	"X25519MLKEM768": true, "SecP256r1MLKEM768": true, "SecP384r1MLKEM1024": true,
 }
 
+// narrowTypes wrap differently from MaxVersion's uint16, so a name declared
+// with one of them is left unresolved.
+var narrowTypes = map[string]bool{"int8": true, "uint8": true, "byte": true, "int16": true}
+
 // intTypes are the conversions version looks through, as in uint16(x).
 var intTypes = map[string]bool{
 	"int": true, "int32": true, "int64": true,
@@ -168,9 +172,10 @@ func TestSourceKeepsMLKEM(t *testing.T) {
 //
 // It is a syntax-only scan by design, with no type checking: names resolve to
 // a declaration in the same file by name alone (no scopes, no later
-// reassignment), and fields are matched by name, not by owning type. That is
-// enough to catch an opt-out written in a normal way; the handshake test and
-// code review cover the rest.
+// reassignment). A literal counts as a tls.Config by its written type (or its
+// enclosing slice or map's, when elided); assignments are matched by field
+// name only. That is enough to catch an opt-out written in a normal way; the
+// handshake test and code review cover the rest.
 func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	t.Helper()
 	file, err := parser.ParseFile(fset, rel, src, parser.SkipObjectResolution)
@@ -184,9 +189,7 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.ValueSpec:
-			// A narrower declared type (uint8, int8) wraps differently from
-			// the uint16 arithmetic below, so such names stay unresolved.
-			if typ, ok := n.Type.(*ast.Ident); n.Type != nil && (!ok || !intTypes[typ.Name]) {
+			if typ, ok := n.Type.(*ast.Ident); ok && narrowTypes[typ.Name] {
 				return true
 			}
 			if len(n.Names) == len(n.Values) {
@@ -282,7 +285,7 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	}
 	// Errors name the file, line and field only: the value's source text could
 	// hold anything, and CI logs are widely readable.
-	// inConfig is true for a field of a Config literal (tls.Config); there a
+	// inConfig is true for a field of a tls.Config literal; there a
 	// MaxVersion the guard cannot evaluate fails, elsewhere the field may
 	// belong to an unrelated type and only a known pre-1.3 value fails.
 	check := func(field string, value ast.Expr, inConfig bool) {
@@ -312,10 +315,56 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 			}
 		}
 	}
+	// The names crypto/tls is imported under in this file; "." is a dot import.
+	tlsNames := map[string]bool{}
+	for _, imp := range file.Imports {
+		if imp.Path.Value == `"crypto/tls"` {
+			if imp.Name == nil {
+				tlsNames["tls"] = true
+			} else {
+				tlsNames[imp.Name.Name] = true
+			}
+		}
+	}
+	// isTLSConfig reports whether a written type is tls.Config or *tls.Config.
+	isTLSConfig := func(typ ast.Expr) bool {
+		if star, ok := typ.(*ast.StarExpr); ok {
+			typ = star.X
+		}
+		switch typ := typ.(type) {
+		case *ast.SelectorExpr:
+			pkg, ok := typ.X.(*ast.Ident)
+			return ok && tlsNames[pkg.Name] && typ.Sel.Name == "Config"
+		case *ast.Ident:
+			return tlsNames["."] && typ.Name == "Config"
+		}
+		return false
+	}
+	// elided holds literals whose type is left out inside a []tls.Config,
+	// []*tls.Config or map of them, as in []tls.Config{{MaxVersion: v}}.
+	elided := map[*ast.CompositeLit]bool{}
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.CompositeLit:
-			inConfig := constName(n.Type) == "Config"
+			var elem ast.Expr
+			switch typ := n.Type.(type) {
+			case *ast.ArrayType:
+				elem = typ.Elt
+			case *ast.MapType:
+				elem = typ.Value
+			}
+			for _, elt := range n.Elts {
+				if kv, ok := elt.(*ast.KeyValueExpr); ok {
+					elt = kv.Value
+				}
+				if u, ok := elt.(*ast.UnaryExpr); ok && u.Op == token.AND {
+					elt = u.X
+				}
+				if lit, ok := elt.(*ast.CompositeLit); ok && lit.Type == nil && elem != nil && isTLSConfig(elem) {
+					elided[lit] = true
+				}
+			}
+			inConfig := isTLSConfig(n.Type) || elided[n]
 			for _, elt := range n.Elts {
 				if kv, ok := elt.(*ast.KeyValueExpr); ok {
 					if id, ok := kv.Key.(*ast.Ident); ok {
