@@ -168,9 +168,12 @@ func TestSourceKeepsMLKEM(t *testing.T) {
 //
 // It is a syntax-only scan by design, with no type checking: names resolve to
 // a declaration in the same file by name alone (no scopes, no later
-// reassignment), and fields are matched by name, not by owning type. That is
-// enough to catch an opt-out written in a normal way; the handshake test and
-// code review cover the rest.
+// reassignment), and a name (even VersionTLS13 or nil) that is also a parameter, a range variable, a
+// multi-value assignment or a narrow-typed var anywhere in the file stays
+// unresolved. A literal counts as a tls.Config by its written type (or its
+// enclosing slice or map's, when elided); assignments are matched by field
+// name only. That is enough to catch an opt-out written in a normal way; the
+// handshake test and code review cover the rest.
 func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	t.Helper()
 	file, err := parser.ParseFile(fset, rel, src, parser.SkipObjectResolution)
@@ -181,19 +184,61 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	// Consts and vars declared in this file (var, const and :=), so that
 	// "MaxVersion: maxTLS" is judged by what maxTLS holds, not by its name.
 	decls := map[string]ast.Expr{}
+	// Names with any declaration that cannot be judged stay unresolved, even
+	// if another declaration of the same name elsewhere in the file could be.
+	unresolvable := map[string]bool{}
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.ValueSpec:
-			if len(n.Names) == len(n.Values) {
-				for i, name := range n.Names {
+			// Only declarations whose type is known to be safe are kept: a
+			// narrower or named integer type (uint8, type small uint8) wraps
+			// differently from the uint16 arithmetic below, so such names stay
+			// unresolved. Curve lists and tls.CurveID values are kept.
+			safe := len(n.Names) == len(n.Values)
+			switch typ := n.Type.(type) {
+			case nil, *ast.ArrayType:
+			case *ast.Ident:
+				safe = safe && (intTypes[typ.Name] || typ.Name == "CurveID")
+			case *ast.SelectorExpr:
+				safe = safe && typ.Sel.Name == "CurveID"
+			default:
+				safe = false
+			}
+			for i, name := range n.Names {
+				if safe {
 					decls[name.Name] = n.Values[i]
+				} else {
+					unresolvable[name.Name] = true
 				}
 			}
 		case *ast.AssignStmt:
-			if n.Tok == token.DEFINE && len(n.Lhs) == len(n.Rhs) {
+			if n.Tok == token.DEFINE {
 				for i, lhs := range n.Lhs {
 					if id, ok := lhs.(*ast.Ident); ok {
-						decls[id.Name] = n.Rhs[i]
+						if len(n.Lhs) == len(n.Rhs) {
+							decls[id.Name] = n.Rhs[i]
+						} else {
+							unresolvable[id.Name] = true
+						}
+					}
+				}
+			}
+		case *ast.RangeStmt:
+			if n.Tok == token.DEFINE {
+				for _, e := range []ast.Expr{n.Key, n.Value} {
+					if id, ok := e.(*ast.Ident); ok {
+						unresolvable[id.Name] = true
+					}
+				}
+			}
+		case *ast.FuncType:
+			for _, list := range []*ast.FieldList{n.Params, n.Results} {
+				if list == nil {
+					continue
+				}
+				for _, field := range list.List {
+					for _, name := range field.Names {
+						unresolvable[name.Name] = true
 					}
 				}
 			}
@@ -203,6 +248,11 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	resolve := func(value ast.Expr) ast.Expr {
 		for range 8 { // bounded: a const may name another const
 			id, ok := ast.Unparen(value).(*ast.Ident)
+			if ok && unresolvable[id.Name] {
+				// Not judged by its spelling either: a local VersionTLS13 or
+				// nil may hold anything.
+				return &ast.BadExpr{From: id.Pos(), To: id.End()}
+			}
 			if !ok || decls[id.Name] == nil {
 				break
 			}
@@ -277,7 +327,10 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	}
 	// Errors name the file, line and field only: the value's source text could
 	// hold anything, and CI logs are widely readable.
-	check := func(field string, value ast.Expr) {
+	// inConfig is true for a field of a tls.Config literal; there a
+	// MaxVersion the guard cannot evaluate fails, elsewhere the field may
+	// belong to an unrelated type and only a known pre-1.3 value fails.
+	check := func(field string, value ast.Expr, inConfig bool) {
 		if field != "CurvePreferences" && field != "MaxVersion" {
 			return
 		}
@@ -297,18 +350,83 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		}
 		if field == "MaxVersion" {
 			switch v, ok := version(value, 0); {
-			case !ok:
+			case !ok && inConfig:
 				t.Errorf("%s:%d: MaxVersion is not a constant expression the guard can evaluate; leave it unset or use tls.VersionTLS13", rel, line)
-			case v != 0 && v < tls13:
+			case ok && v != 0 && v < tls13:
 				t.Errorf("%s:%d: MaxVersion rules out TLS 1.3 and with it the post-quantum key exchange", rel, line)
 			}
 		}
 	}
+	// The names crypto/tls is imported under in this file; "." is a dot import.
+	tlsNames := map[string]bool{}
+	for _, imp := range file.Imports {
+		if path, err := strconv.Unquote(imp.Path.Value); err == nil && path == "crypto/tls" {
+			if imp.Name == nil {
+				tlsNames["tls"] = true
+			} else {
+				tlsNames[imp.Name.Name] = true
+			}
+		}
+	}
+	// isTLSConfig reports whether a written type is tls.Config or *tls.Config.
+	isTLSConfig := func(typ ast.Expr) bool {
+		if star, ok := typ.(*ast.StarExpr); ok {
+			typ = star.X
+		}
+		switch typ := typ.(type) {
+		case *ast.SelectorExpr:
+			pkg, ok := typ.X.(*ast.Ident)
+			return ok && tlsNames[pkg.Name] && typ.Sel.Name == "Config"
+		case *ast.Ident:
+			return tlsNames["."] && typ.Name == "Config"
+		}
+		return false
+	}
+	// inferred holds the type of literals whose type is left out, taken from
+	// the enclosing slice or map (keys too) at any depth, as in
+	// map[string][]tls.Config{"x": {{MaxVersion: v}}}.
+	inferred := map[*ast.CompositeLit]ast.Expr{}
+	// infer records typ for elt when elt is a literal with its type left out;
+	// for a *T typ that is T, since {...} there stands for &T{...}. Parens
+	// around the type, as in [](*tls.Config), are looked through. A nil typ
+	// records nothing.
+	infer := func(elt, typ ast.Expr) {
+		typ = ast.Unparen(typ)
+		if star, ok := typ.(*ast.StarExpr); ok {
+			typ = ast.Unparen(star.X)
+		}
+		if lit, ok := elt.(*ast.CompositeLit); ok && lit.Type == nil && typ != nil {
+			inferred[lit] = typ
+		}
+	}
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch n := n.(type) {
-		case *ast.KeyValueExpr:
-			if id, ok := n.Key.(*ast.Ident); ok {
-				check(id.Name, n.Value)
+		case *ast.CompositeLit:
+			typ := n.Type
+			if typ == nil {
+				typ = inferred[n]
+			}
+			var key, elem ast.Expr
+			switch t := typ.(type) {
+			case *ast.ArrayType:
+				elem = t.Elt
+			case *ast.MapType:
+				key, elem = t.Key, t.Value
+			}
+			for _, elt := range n.Elts {
+				if kv, ok := elt.(*ast.KeyValueExpr); ok {
+					infer(kv.Key, key)
+					elt = kv.Value
+				}
+				infer(elt, elem)
+			}
+			inConfig := isTLSConfig(typ)
+			for _, elt := range n.Elts {
+				if kv, ok := elt.(*ast.KeyValueExpr); ok {
+					if id, ok := kv.Key.(*ast.Ident); ok {
+						check(id.Name, kv.Value, inConfig)
+					}
+				}
 			}
 		case *ast.AssignStmt:
 			for i, lhs := range n.Lhs {
@@ -316,9 +434,9 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 				switch {
 				case !ok:
 				case len(n.Rhs) == len(n.Lhs):
-					check(sel.Sel.Name, n.Rhs[i])
+					check(sel.Sel.Name, n.Rhs[i], false)
 				case len(n.Rhs) == 1: // a, b = f(): every name takes a result of the one call
-					check(sel.Sel.Name, n.Rhs[0])
+					check(sel.Sel.Name, n.Rhs[0], false)
 				}
 			}
 		}
