@@ -38,6 +38,12 @@ var mlkemGroups = map[string]bool{
 	"X25519MLKEM768": true, "SecP256r1MLKEM768": true, "SecP384r1MLKEM1024": true,
 }
 
+// intTypes are the conversions version looks through, as in uint16(x).
+var intTypes = map[string]bool{
+	"int": true, "int32": true, "int64": true,
+	"uint": true, "uint16": true, "uint32": true, "uint64": true,
+}
+
 // oldDefaultRe finds "default=go1.N" in //go:debug lines and godebug
 // directives. Any N below 24 rolls every GODEBUG default back to that release,
 // tlsmlkem=0 included, without naming tlsmlkem.
@@ -229,23 +235,38 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		return false
 	}
 	// version evaluates a TLS version expression built from integer literals,
-	// tls.Version* constants and + - |. ok is false for anything else.
-	var version func(e ast.Expr) (v uint64, ok bool)
-	version = func(e ast.Expr) (uint64, bool) {
+	// tls.Version* constants, + - |, unary + and integer conversions, wrapped
+	// to uint16 as MaxVersion is. ok is false for anything else, and for a
+	// chain deeper than 16 steps (a name defined in terms of itself).
+	var version func(e ast.Expr, depth int) (v uint64, ok bool)
+	version = func(e ast.Expr, depth int) (uint64, bool) {
+		if depth > 16 {
+			return 0, false
+		}
 		e = resolve(e)
 		switch e := e.(type) {
 		case *ast.BasicLit:
 			v, err := strconv.ParseUint(e.Value, 0, 64)
-			return v, e.Kind == token.INT && err == nil
+			return v & 0xffff, e.Kind == token.INT && err == nil
+		case *ast.UnaryExpr:
+			if e.Op == token.ADD {
+				return version(e.X, depth+1)
+			}
+			return 0, false
+		case *ast.CallExpr: // uint16(x) and other integer conversions
+			if fn, ok := e.Fun.(*ast.Ident); ok && intTypes[fn.Name] && len(e.Args) == 1 {
+				return version(e.Args[0], depth+1)
+			}
+			return 0, false
 		case *ast.BinaryExpr:
-			x, okx := version(e.X)
-			y, oky := version(e.Y)
+			x, okx := version(e.X, depth+1)
+			y, oky := version(e.Y, depth+1)
 			switch {
 			case !okx || !oky:
 			case e.Op == token.ADD:
-				return x + y, true
+				return (x + y) & 0xffff, true
 			case e.Op == token.SUB:
-				return x - y, true
+				return (x - y) & 0xffff, true
 			case e.Op == token.OR:
 				return x | y, true
 			}
@@ -274,8 +295,13 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 				t.Errorf("%s:%d: CurvePreferences is not a list literal declared in this file, so the guard cannot check it for an ML-KEM group; use one that includes tls.X25519MLKEM768", rel, line)
 			}
 		}
-		if v, ok := version(value); field == "MaxVersion" && ok && v != 0 && v < tls13 {
-			t.Errorf("%s:%d: MaxVersion rules out TLS 1.3 and with it the post-quantum key exchange", rel, line)
+		if field == "MaxVersion" {
+			switch v, ok := version(value, 0); {
+			case !ok:
+				t.Errorf("%s:%d: MaxVersion is not a constant expression the guard can evaluate; leave it unset or use tls.VersionTLS13", rel, line)
+			case v != 0 && v < tls13:
+				t.Errorf("%s:%d: MaxVersion rules out TLS 1.3 and with it the post-quantum key exchange", rel, line)
+			}
 		}
 	}
 	ast.Inspect(file, func(n ast.Node) bool {
