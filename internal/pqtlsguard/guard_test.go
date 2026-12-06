@@ -162,13 +162,24 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		t.Error(err)
 		return
 	}
-	// Single-name consts and vars declared in this file, so that
-	// "MaxVersion: maxTLS" is judged by what maxTLS holds.
+	// Consts and vars declared in this file (var, const and :=), so that
+	// "MaxVersion: maxTLS" is judged by what maxTLS holds, not by its name.
 	decls := map[string]ast.Expr{}
 	ast.Inspect(file, func(n ast.Node) bool {
-		if spec, ok := n.(*ast.ValueSpec); ok && len(spec.Names) == len(spec.Values) {
-			for i, name := range spec.Names {
-				decls[name.Name] = spec.Values[i]
+		switch n := n.(type) {
+		case *ast.ValueSpec:
+			if len(n.Names) == len(n.Values) {
+				for i, name := range n.Names {
+					decls[name.Name] = n.Values[i]
+				}
+			}
+		case *ast.AssignStmt:
+			if n.Tok == token.DEFINE && len(n.Lhs) == len(n.Rhs) {
+				for i, lhs := range n.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok {
+						decls[id.Name] = n.Rhs[i]
+					}
+				}
 			}
 		}
 		return true
@@ -195,26 +206,48 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		})
 		return found
 	}
+	// hasMLKEM reports whether a curve list literal names an ML-KEM group
+	// among its elements, judging each element by its resolved value.
+	hasMLKEM := func(lit *ast.CompositeLit) bool {
+		for _, elt := range lit.Elts {
+			switch e := resolve(elt).(type) {
+			case *ast.SelectorExpr: // tls.X25519MLKEM768
+				if mlkemRe.MatchString(e.Sel.Name) {
+					return true
+				}
+			case *ast.Ident: // dot import
+				if mlkemRe.MatchString(e.Name) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	// Errors name the file, line and field only: the value's source text could
+	// hold anything, and CI logs are widely readable.
 	check := func(field string, value ast.Expr) {
 		if field != "CurvePreferences" && field != "MaxVersion" {
 			return
 		}
 		line := fset.Position(value.Pos()).Line
-		shown := string(src[fset.Position(value.Pos()).Offset:fset.Position(value.End()).Offset])
 		value = resolve(value)
 		if field == "CurvePreferences" {
-			if lit, ok := value.(*ast.CompositeLit); ok && len(lit.Elts) == 0 { // empty means the default
-				return
-			}
-			if id, ok := value.(*ast.Ident); !(ok && id.Name == "nil") && !names(value, mlkemRe) {
-				t.Errorf("%s:%d: CurvePreferences = %s has no ML-KEM group; leave it unset or include tls.X25519MLKEM768", rel, line, shown)
+			lit, isLit := value.(*ast.CompositeLit)
+			id, isIdent := value.(*ast.Ident)
+			switch {
+			case isIdent && id.Name == "nil":
+			case isLit && (len(lit.Elts) == 0 || hasMLKEM(lit)): // empty means the default
+			case isLit:
+				t.Errorf("%s:%d: CurvePreferences has no ML-KEM group; leave it unset or include tls.X25519MLKEM768", rel, line)
+			default:
+				t.Errorf("%s:%d: CurvePreferences is not a list literal declared in this file, so the guard cannot check it for an ML-KEM group; use one that includes tls.X25519MLKEM768", rel, line)
 			}
 		}
 		if field == "MaxVersion" {
 			lit, isLit := value.(*ast.BasicLit)
 			v, err := strconv.ParseUint(types.ExprString(value), 0, 16)
 			if names(value, preTLS13Re) || (isLit && lit.Kind == token.INT && err == nil && v != 0 && v < tls13) {
-				t.Errorf("%s:%d: MaxVersion = %s rules out TLS 1.3 and with it the post-quantum key exchange", rel, line, shown)
+				t.Errorf("%s:%d: MaxVersion rules out TLS 1.3 and with it the post-quantum key exchange", rel, line)
 			}
 		}
 	}
