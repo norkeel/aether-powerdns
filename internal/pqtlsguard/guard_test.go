@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -27,10 +28,23 @@ import (
 var mlkemOptOut = []byte("tlsmlkem=0")
 
 // Without TLS 1.3 there is no ML-KEM key exchange at all.
-var preTLS13Re = regexp.MustCompile(`Version(SSL30|TLS1[0-2])\b`)
+var preTLS13Re = regexp.MustCompile(`Version(SSL30|TLS1[0-2])$`)
 
-// maxScanSize skips large generated or binary files in the source scan.
-const maxScanSize = 1 << 20
+// mlkemRe matches the post-quantum hybrid CurveIDs (X25519MLKEM768,
+// SecP256r1MLKEM768, ...).
+var mlkemRe = regexp.MustCompile(`MLKEM`)
+
+// oldDefaultRe finds "default=go1.N" in //go:debug lines and godebug
+// directives. Any N below 24 rolls every GODEBUG default back to that release,
+// tlsmlkem=0 included, without naming tlsmlkem.
+var oldDefaultRe = regexp.MustCompile(`\bdefault=go1\.(\d+)\b`)
+
+// tls13 is tls.VersionTLS13's wire value, for MaxVersion numeric literals.
+const tls13 = 0x0304
+
+// sniffSize is how much of a file is checked for NUL bytes to tell binaries,
+// which the source scan skips, from text of any size.
+const sniffSize = 8000
 
 // TestDefaultHandshakeUsesMLKEM asks crypto/tls itself, so it covers
 // everything that sets this module's GODEBUG defaults: go.mod's go line, its
@@ -75,9 +89,9 @@ func TestDefaultHandshakeUsesMLKEM(t *testing.T) {
 }
 
 // TestSourceKeepsMLKEM scans the module for opt-outs the handshake test
-// cannot see: //go:debug lines in main packages, GODEBUG in Dockerfiles and
-// manifests, and tls.Configs that pin curves without ML-KEM or cap the
-// version below TLS 1.3.
+// cannot see: //go:debug lines in main packages (tlsmlkem=0 or a pre-1.24
+// default=), GODEBUG in Dockerfiles and manifests, and tls.Configs that pin
+// curves without ML-KEM or cap the version below TLS 1.3.
 func TestSourceKeepsMLKEM(t *testing.T) {
 	self, err := os.Getwd()
 	if err != nil {
@@ -112,16 +126,21 @@ func TestSourceKeepsMLKEM(t *testing.T) {
 		if !d.Type().IsRegular() || strings.HasSuffix(path, ".md") { // prose may name the setting
 			return nil
 		}
-		if info, err := d.Info(); err != nil || info.Size() > maxScanSize {
-			return err
-		}
 		src, err := os.ReadFile(path)
 		if err != nil {
 			return err
 		}
+		if bytes.IndexByte(src[:min(len(src), sniffSize)], 0) >= 0 { // binary
+			return nil
+		}
 		rel, _ := filepath.Rel(root, path)
 		if bytes.Contains(src, mlkemOptOut) {
 			t.Errorf("%s sets GODEBUG %s, which turns off the post-quantum TLS key exchange", rel, mlkemOptOut)
+		}
+		for _, m := range oldDefaultRe.FindAllSubmatch(src, -1) {
+			if minor, err := strconv.Atoi(string(m[1])); err == nil && minor < 24 {
+				t.Errorf("%s sets GODEBUG %s, which rolls defaults back to before Go 1.24 and turns off the post-quantum TLS key exchange", rel, m[0])
+			}
 		}
 		if strings.HasSuffix(path, ".go") && !strings.HasSuffix(path, "_test.go") &&
 			(bytes.Contains(src, []byte("CurvePreferences")) || bytes.Contains(src, []byte("MaxVersion"))) {
@@ -143,17 +162,60 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		t.Error(err)
 		return
 	}
+	// Single-name consts and vars declared in this file, so that
+	// "MaxVersion: maxTLS" is judged by what maxTLS holds.
+	decls := map[string]ast.Expr{}
+	ast.Inspect(file, func(n ast.Node) bool {
+		if spec, ok := n.(*ast.ValueSpec); ok && len(spec.Names) == len(spec.Values) {
+			for i, name := range spec.Names {
+				decls[name.Name] = spec.Values[i]
+			}
+		}
+		return true
+	})
+	resolve := func(value ast.Expr) ast.Expr {
+		for range 8 { // bounded: a const may name another const
+			id, ok := ast.Unparen(value).(*ast.Ident)
+			if !ok || decls[id.Name] == nil {
+				break
+			}
+			value = decls[id.Name]
+		}
+		return ast.Unparen(value)
+	}
+	// names reports whether any identifier in e matches re. It walks the AST
+	// because types.ExprString abbreviates composite literals to "T{…}".
+	names := func(e ast.Expr, re *regexp.Regexp) bool {
+		found := false
+		ast.Inspect(e, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && re.MatchString(id.Name) {
+				found = true
+			}
+			return !found
+		})
+		return found
+	}
 	check := func(field string, value ast.Expr) {
 		if field != "CurvePreferences" && field != "MaxVersion" {
 			return
 		}
-		text := types.ExprString(value)
 		line := fset.Position(value.Pos()).Line
-		if field == "CurvePreferences" && text != "nil" && !strings.Contains(text, "MLKEM") {
-			t.Errorf("%s:%d: CurvePreferences = %s has no ML-KEM group; leave it unset or list tls.X25519MLKEM768 first", rel, line, text)
+		shown := string(src[fset.Position(value.Pos()).Offset:fset.Position(value.End()).Offset])
+		value = resolve(value)
+		if field == "CurvePreferences" {
+			if lit, ok := value.(*ast.CompositeLit); ok && len(lit.Elts) == 0 { // empty means the default
+				return
+			}
+			if id, ok := value.(*ast.Ident); !(ok && id.Name == "nil") && !names(value, mlkemRe) {
+				t.Errorf("%s:%d: CurvePreferences = %s has no ML-KEM group; leave it unset or include tls.X25519MLKEM768", rel, line, shown)
+			}
 		}
-		if field == "MaxVersion" && preTLS13Re.MatchString(text) {
-			t.Errorf("%s:%d: MaxVersion = %s rules out TLS 1.3 and with it the post-quantum key exchange", rel, line, text)
+		if field == "MaxVersion" {
+			lit, isLit := value.(*ast.BasicLit)
+			v, err := strconv.ParseUint(types.ExprString(value), 0, 16)
+			if names(value, preTLS13Re) || (isLit && lit.Kind == token.INT && err == nil && v != 0 && v < tls13) {
+				t.Errorf("%s:%d: MaxVersion = %s rules out TLS 1.3 and with it the post-quantum key exchange", rel, line, shown)
+			}
 		}
 	}
 	ast.Inspect(file, func(n ast.Node) bool {
@@ -164,8 +226,13 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 			}
 		case *ast.AssignStmt:
 			for i, lhs := range n.Lhs {
-				if sel, ok := lhs.(*ast.SelectorExpr); ok && i < len(n.Rhs) {
+				sel, ok := lhs.(*ast.SelectorExpr)
+				switch {
+				case !ok:
+				case len(n.Rhs) == len(n.Lhs):
 					check(sel.Sel.Name, n.Rhs[i])
+				case len(n.Rhs) == 1: // a, b = f(): every name takes a result of the one call
+					check(sel.Sel.Name, n.Rhs[0])
 				}
 			}
 		}
