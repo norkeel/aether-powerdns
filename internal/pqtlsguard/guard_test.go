@@ -10,7 +10,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"go/types"
 	"io/fs"
 	"math/big"
 	"net"
@@ -27,19 +26,24 @@ import (
 // default key exchanges.
 var mlkemOptOut = []byte("tlsmlkem=0")
 
-// Without TLS 1.3 there is no ML-KEM key exchange at all.
-var preTLS13Re = regexp.MustCompile(`Version(SSL30|TLS1[0-2])$`)
+// tlsVersions holds crypto/tls's version constants, so that MaxVersion is
+// judged by value. Without TLS 1.3 there is no ML-KEM key exchange at all.
+var tlsVersions = map[string]uint64{
+	"VersionSSL30": 0x0300, "VersionTLS10": 0x0301, "VersionTLS11": 0x0302,
+	"VersionTLS12": 0x0303, "VersionTLS13": 0x0304,
+}
 
-// mlkemRe matches the post-quantum hybrid CurveIDs (X25519MLKEM768,
-// SecP256r1MLKEM768, ...).
-var mlkemRe = regexp.MustCompile(`MLKEM`)
+// mlkemGroups are crypto/tls's post-quantum hybrid CurveIDs.
+var mlkemGroups = map[string]bool{
+	"X25519MLKEM768": true, "SecP256r1MLKEM768": true, "SecP384r1MLKEM1024": true,
+}
 
 // oldDefaultRe finds "default=go1.N" in //go:debug lines and godebug
 // directives. Any N below 24 rolls every GODEBUG default back to that release,
 // tlsmlkem=0 included, without naming tlsmlkem.
 var oldDefaultRe = regexp.MustCompile(`\bdefault=go1\.(\d+)\b`)
 
-// tls13 is tls.VersionTLS13's wire value, for MaxVersion numeric literals.
+// tls13 is tls.VersionTLS13's wire value.
 const tls13 = 0x0304
 
 // sniffSize is how much of a file is checked for NUL bytes to tell binaries,
@@ -155,6 +159,12 @@ func TestSourceKeepsMLKEM(t *testing.T) {
 
 // checkTLSFields flags CurvePreferences without an ML-KEM group and
 // MaxVersion below TLS 1.3, in composite literals and assignments alike.
+//
+// It is a syntax-only scan by design, with no type checking: names resolve to
+// a declaration in the same file by name alone (no scopes, no later
+// reassignment), and fields are matched by name, not by owning type. That is
+// enough to catch an opt-out written in a normal way; the handshake test and
+// code review cover the rest.
 func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	t.Helper()
 	file, err := parser.ParseFile(fset, rel, src, parser.SkipObjectResolution)
@@ -194,34 +204,55 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		}
 		return ast.Unparen(value)
 	}
-	// names reports whether any identifier in e matches re. It walks the AST
-	// because types.ExprString abbreviates composite literals to "T{…}".
-	names := func(e ast.Expr, re *regexp.Regexp) bool {
-		found := false
-		ast.Inspect(e, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok && re.MatchString(id.Name) {
-				found = true
-			}
-			return !found
-		})
-		return found
+	// constName returns the name of a constant reference, tls.X or a
+	// dot-imported X, for the tables above.
+	constName := func(e ast.Expr) string {
+		switch e := e.(type) {
+		case *ast.SelectorExpr:
+			return e.Sel.Name
+		case *ast.Ident:
+			return e.Name
+		}
+		return ""
 	}
-	// hasMLKEM reports whether a curve list literal names an ML-KEM group
-	// among its elements, judging each element by its resolved value.
+	// hasMLKEM reports whether a curve list literal holds an ML-KEM group,
+	// judging each element (keyed ones too) by its resolved value.
 	hasMLKEM := func(lit *ast.CompositeLit) bool {
 		for _, elt := range lit.Elts {
-			switch e := resolve(elt).(type) {
-			case *ast.SelectorExpr: // tls.X25519MLKEM768
-				if mlkemRe.MatchString(e.Sel.Name) {
-					return true
-				}
-			case *ast.Ident: // dot import
-				if mlkemRe.MatchString(e.Name) {
-					return true
-				}
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				elt = kv.Value
+			}
+			if mlkemGroups[constName(resolve(elt))] {
+				return true
 			}
 		}
 		return false
+	}
+	// version evaluates a TLS version expression built from integer literals,
+	// tls.Version* constants and + - |. ok is false for anything else.
+	var version func(e ast.Expr) (v uint64, ok bool)
+	version = func(e ast.Expr) (uint64, bool) {
+		e = resolve(e)
+		switch e := e.(type) {
+		case *ast.BasicLit:
+			v, err := strconv.ParseUint(e.Value, 0, 64)
+			return v, e.Kind == token.INT && err == nil
+		case *ast.BinaryExpr:
+			x, okx := version(e.X)
+			y, oky := version(e.Y)
+			switch {
+			case !okx || !oky:
+			case e.Op == token.ADD:
+				return x + y, true
+			case e.Op == token.SUB:
+				return x - y, true
+			case e.Op == token.OR:
+				return x | y, true
+			}
+			return 0, false
+		}
+		v, ok := tlsVersions[constName(e)]
+		return v, ok
 	}
 	// Errors name the file, line and field only: the value's source text could
 	// hold anything, and CI logs are widely readable.
@@ -243,12 +274,8 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 				t.Errorf("%s:%d: CurvePreferences is not a list literal declared in this file, so the guard cannot check it for an ML-KEM group; use one that includes tls.X25519MLKEM768", rel, line)
 			}
 		}
-		if field == "MaxVersion" {
-			lit, isLit := value.(*ast.BasicLit)
-			v, err := strconv.ParseUint(types.ExprString(value), 0, 16)
-			if names(value, preTLS13Re) || (isLit && lit.Kind == token.INT && err == nil && v != 0 && v < tls13) {
-				t.Errorf("%s:%d: MaxVersion rules out TLS 1.3 and with it the post-quantum key exchange", rel, line)
-			}
+		if v, ok := version(value); field == "MaxVersion" && ok && v != 0 && v < tls13 {
+			t.Errorf("%s:%d: MaxVersion rules out TLS 1.3 and with it the post-quantum key exchange", rel, line)
 		}
 	}
 	ast.Inspect(file, func(n ast.Node) bool {
