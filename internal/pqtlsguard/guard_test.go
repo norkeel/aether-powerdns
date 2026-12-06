@@ -383,7 +383,7 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		return false
 	}
 	// inferred holds the type of literals whose type is left out, taken from
-	// the enclosing slice or map at any depth, as in
+	// the enclosing slice or map (keys too) at any depth, as in
 	// map[string][]tls.Config{"x": {{MaxVersion: v}}}.
 	inferred := map[*ast.CompositeLit]ast.Expr{}
 	ast.Inspect(file, func(n ast.Node) bool {
@@ -393,25 +393,29 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 			if typ == nil {
 				typ = inferred[n]
 			}
-			var elem ast.Expr
-			switch t := typ.(type) {
-			case *ast.ArrayType:
-				elem = t.Elt
-			case *ast.MapType:
-				elem = t.Value
-			}
-			for _, elt := range n.Elts {
-				if kv, ok := elt.(*ast.KeyValueExpr); ok {
-					elt = kv.Value
-				}
+			infer := func(elt, elem ast.Expr) {
 				if u, ok := elt.(*ast.UnaryExpr); ok && u.Op == token.AND {
 					elt = u.X
 				}
+				if star, ok := elem.(*ast.StarExpr); ok {
+					elem = star.X
+				}
 				if lit, ok := elt.(*ast.CompositeLit); ok && lit.Type == nil && elem != nil {
-					if star, ok := elem.(*ast.StarExpr); ok {
-						inferred[lit] = star.X
-					} else {
-						inferred[lit] = elem
+					inferred[lit] = elem
+				}
+			}
+			for _, elt := range n.Elts {
+				kv, isKV := elt.(*ast.KeyValueExpr)
+				switch t := typ.(type) {
+				case *ast.ArrayType:
+					if isKV {
+						elt = kv.Value
+					}
+					infer(elt, t.Elt)
+				case *ast.MapType:
+					if isKV {
+						infer(kv.Key, t.Key)
+						infer(kv.Value, t.Value)
 					}
 				}
 			}
