@@ -168,7 +168,7 @@ func TestSourceKeepsMLKEM(t *testing.T) {
 //
 // It is a syntax-only scan by design, with no type checking: names resolve to
 // a declaration in the same file by name alone (no scopes, no later
-// reassignment), and a name that is also a parameter, a range variable, a
+// reassignment), and a name (even VersionTLS13 or nil) that is also a parameter, a range variable, a
 // multi-value assignment or a narrow-typed var anywhere in the file stays
 // unresolved. A literal counts as a tls.Config by its written type (or its
 // enclosing slice or map's, when elided); assignments are matched by field
@@ -248,7 +248,12 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	resolve := func(value ast.Expr) ast.Expr {
 		for range 8 { // bounded: a const may name another const
 			id, ok := ast.Unparen(value).(*ast.Ident)
-			if !ok || unresolvable[id.Name] || decls[id.Name] == nil {
+			if ok && unresolvable[id.Name] {
+				// Not judged by its spelling either: a local VersionTLS13 or
+				// nil may hold anything.
+				return &ast.BadExpr{From: id.Pos(), To: id.End()}
+			}
+			if !ok || decls[id.Name] == nil {
 				break
 			}
 			value = decls[id.Name]
@@ -355,7 +360,7 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	// The names crypto/tls is imported under in this file; "." is a dot import.
 	tlsNames := map[string]bool{}
 	for _, imp := range file.Imports {
-		if imp.Path.Value == `"crypto/tls"` {
+		if path, err := strconv.Unquote(imp.Path.Value); err == nil && path == "crypto/tls" {
 			if imp.Name == nil {
 				tlsNames["tls"] = true
 			} else {
@@ -377,18 +382,23 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		}
 		return false
 	}
-	// elided holds literals whose type is left out inside a []tls.Config,
-	// []*tls.Config or map of them, as in []tls.Config{{MaxVersion: v}}.
-	elided := map[*ast.CompositeLit]bool{}
+	// inferred holds the type of literals whose type is left out, taken from
+	// the enclosing slice or map at any depth, as in
+	// map[string][]tls.Config{"x": {{MaxVersion: v}}}.
+	inferred := map[*ast.CompositeLit]ast.Expr{}
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.CompositeLit:
+			typ := n.Type
+			if typ == nil {
+				typ = inferred[n]
+			}
 			var elem ast.Expr
-			switch typ := n.Type.(type) {
+			switch t := typ.(type) {
 			case *ast.ArrayType:
-				elem = typ.Elt
+				elem = t.Elt
 			case *ast.MapType:
-				elem = typ.Value
+				elem = t.Value
 			}
 			for _, elt := range n.Elts {
 				if kv, ok := elt.(*ast.KeyValueExpr); ok {
@@ -397,11 +407,15 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 				if u, ok := elt.(*ast.UnaryExpr); ok && u.Op == token.AND {
 					elt = u.X
 				}
-				if lit, ok := elt.(*ast.CompositeLit); ok && lit.Type == nil && elem != nil && isTLSConfig(elem) {
-					elided[lit] = true
+				if lit, ok := elt.(*ast.CompositeLit); ok && lit.Type == nil && elem != nil {
+					if star, ok := elem.(*ast.StarExpr); ok {
+						inferred[lit] = star.X
+					} else {
+						inferred[lit] = elem
+					}
 				}
 			}
-			inConfig := isTLSConfig(n.Type) || elided[n]
+			inConfig := isTLSConfig(typ)
 			for _, elt := range n.Elts {
 				if kv, ok := elt.(*ast.KeyValueExpr); ok {
 					if id, ok := kv.Key.(*ast.Ident); ok {
