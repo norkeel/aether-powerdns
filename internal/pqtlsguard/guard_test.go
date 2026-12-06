@@ -184,6 +184,11 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.ValueSpec:
+			// A narrower declared type (uint8, int8) wraps differently from
+			// the uint16 arithmetic below, so such names stay unresolved.
+			if typ, ok := n.Type.(*ast.Ident); n.Type != nil && (!ok || !intTypes[typ.Name]) {
+				return true
+			}
 			if len(n.Names) == len(n.Values) {
 				for i, name := range n.Names {
 					decls[name.Name] = n.Values[i]
@@ -277,7 +282,10 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	}
 	// Errors name the file, line and field only: the value's source text could
 	// hold anything, and CI logs are widely readable.
-	check := func(field string, value ast.Expr) {
+	// inConfig is true for a field of a Config literal (tls.Config); there a
+	// MaxVersion the guard cannot evaluate fails, elsewhere the field may
+	// belong to an unrelated type and only a known pre-1.3 value fails.
+	check := func(field string, value ast.Expr, inConfig bool) {
 		if field != "CurvePreferences" && field != "MaxVersion" {
 			return
 		}
@@ -297,18 +305,23 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		}
 		if field == "MaxVersion" {
 			switch v, ok := version(value, 0); {
-			case !ok:
+			case !ok && inConfig:
 				t.Errorf("%s:%d: MaxVersion is not a constant expression the guard can evaluate; leave it unset or use tls.VersionTLS13", rel, line)
-			case v != 0 && v < tls13:
+			case ok && v != 0 && v < tls13:
 				t.Errorf("%s:%d: MaxVersion rules out TLS 1.3 and with it the post-quantum key exchange", rel, line)
 			}
 		}
 	}
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch n := n.(type) {
-		case *ast.KeyValueExpr:
-			if id, ok := n.Key.(*ast.Ident); ok {
-				check(id.Name, n.Value)
+		case *ast.CompositeLit:
+			inConfig := constName(n.Type) == "Config"
+			for _, elt := range n.Elts {
+				if kv, ok := elt.(*ast.KeyValueExpr); ok {
+					if id, ok := kv.Key.(*ast.Ident); ok {
+						check(id.Name, kv.Value, inConfig)
+					}
+				}
 			}
 		case *ast.AssignStmt:
 			for i, lhs := range n.Lhs {
@@ -316,9 +329,9 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 				switch {
 				case !ok:
 				case len(n.Rhs) == len(n.Lhs):
-					check(sel.Sel.Name, n.Rhs[i])
+					check(sel.Sel.Name, n.Rhs[i], false)
 				case len(n.Rhs) == 1: // a, b = f(): every name takes a result of the one call
-					check(sel.Sel.Name, n.Rhs[0])
+					check(sel.Sel.Name, n.Rhs[0], false)
 				}
 			}
 		}
