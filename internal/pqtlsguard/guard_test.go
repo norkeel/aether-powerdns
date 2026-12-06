@@ -1,0 +1,327 @@
+package pqtlsguard
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// mlkemOptOut is the GODEBUG setting that drops X25519MLKEM768 from the
+// default key exchanges.
+var mlkemOptOut = []byte("tlsmlkem=0")
+
+// tlsVersions holds crypto/tls's version constants, so that MaxVersion is
+// judged by value. Without TLS 1.3 there is no ML-KEM key exchange at all.
+var tlsVersions = map[string]uint64{
+	"VersionSSL30": 0x0300, "VersionTLS10": 0x0301, "VersionTLS11": 0x0302,
+	"VersionTLS12": 0x0303, "VersionTLS13": 0x0304,
+}
+
+// mlkemGroups are crypto/tls's post-quantum hybrid CurveIDs.
+var mlkemGroups = map[string]bool{
+	"X25519MLKEM768": true, "SecP256r1MLKEM768": true, "SecP384r1MLKEM1024": true,
+}
+
+// intTypes are the conversions version looks through, as in uint16(x).
+var intTypes = map[string]bool{
+	"int": true, "int32": true, "int64": true,
+	"uint": true, "uint16": true, "uint32": true, "uint64": true,
+}
+
+// oldDefaultRe finds "default=go1.N" in //go:debug lines and godebug
+// directives. Any N below 24 rolls every GODEBUG default back to that release,
+// tlsmlkem=0 included, without naming tlsmlkem.
+var oldDefaultRe = regexp.MustCompile(`\bdefault=go1\.(\d+)\b`)
+
+// tls13 is tls.VersionTLS13's wire value.
+const tls13 = 0x0304
+
+// sniffSize is how much of a file is checked for NUL bytes to tell binaries,
+// which the source scan skips, from text of any size.
+const sniffSize = 8000
+
+// TestDefaultHandshakeUsesMLKEM asks crypto/tls itself, so it covers
+// everything that sets this module's GODEBUG defaults: go.mod's go line, its
+// godebug directives, and the GODEBUG environment CI runs with.
+func TestDefaultHandshakeUsesMLKEM(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		DNSNames:     []string{"guard.test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+	server := tls.Server(serverConn, &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+	})
+	go server.Handshake() //nolint:errcheck // the client side reports failures
+	client := tls.Client(clientConn, &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, ServerName: "guard.test"})
+	if err := client.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	if got := client.ConnectionState().CurveID; got != tls.X25519MLKEM768 {
+		t.Fatalf("default TLS key exchange is %v, want X25519MLKEM768: check go.mod's go line (1.24+), its godebug directives and GODEBUG for tlsmlkem=0", got)
+	}
+}
+
+// TestSourceKeepsMLKEM scans the module for opt-outs the handshake test
+// cannot see: //go:debug lines in main packages (tlsmlkem=0 or a pre-1.24
+// default=), GODEBUG in Dockerfiles and manifests, and tls.Configs that pin
+// curves without ML-KEM or cap the version below TLS 1.3.
+func TestSourceKeepsMLKEM(t *testing.T) {
+	self, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := self
+	for {
+		if _, err := os.Stat(filepath.Join(root, "go.mod")); err == nil {
+			break
+		}
+		parent := filepath.Dir(root)
+		if parent == root {
+			t.Fatal("go.mod not found above the test directory")
+		}
+		root = parent
+	}
+
+	fset := token.NewFileSet()
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			switch {
+			case path == self: // names the settings it bans
+				return filepath.SkipDir
+			case d.Name() == ".git", d.Name() == "vendor", d.Name() == "node_modules", d.Name() == "testdata":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() || strings.HasSuffix(path, ".md") { // prose may name the setting
+			return nil
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if bytes.IndexByte(src[:min(len(src), sniffSize)], 0) >= 0 { // binary
+			return nil
+		}
+		rel, _ := filepath.Rel(root, path)
+		if bytes.Contains(src, mlkemOptOut) {
+			t.Errorf("%s sets GODEBUG %s, which turns off the post-quantum TLS key exchange", rel, mlkemOptOut)
+		}
+		for _, m := range oldDefaultRe.FindAllSubmatch(src, -1) {
+			if minor, err := strconv.Atoi(string(m[1])); err == nil && minor < 24 {
+				t.Errorf("%s sets GODEBUG %s, which rolls defaults back to before Go 1.24 and turns off the post-quantum TLS key exchange", rel, m[0])
+			}
+		}
+		if strings.HasSuffix(path, ".go") && !strings.HasSuffix(path, "_test.go") &&
+			(bytes.Contains(src, []byte("CurvePreferences")) || bytes.Contains(src, []byte("MaxVersion"))) {
+			checkTLSFields(t, fset, rel, src)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// checkTLSFields flags CurvePreferences without an ML-KEM group and
+// MaxVersion below TLS 1.3, in composite literals and assignments alike.
+//
+// It is a syntax-only scan by design, with no type checking: names resolve to
+// a declaration in the same file by name alone (no scopes, no later
+// reassignment), and fields are matched by name, not by owning type. That is
+// enough to catch an opt-out written in a normal way; the handshake test and
+// code review cover the rest.
+func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
+	t.Helper()
+	file, err := parser.ParseFile(fset, rel, src, parser.SkipObjectResolution)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	// Consts and vars declared in this file (var, const and :=), so that
+	// "MaxVersion: maxTLS" is judged by what maxTLS holds, not by its name.
+	decls := map[string]ast.Expr{}
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.ValueSpec:
+			if len(n.Names) == len(n.Values) {
+				for i, name := range n.Names {
+					decls[name.Name] = n.Values[i]
+				}
+			}
+		case *ast.AssignStmt:
+			if n.Tok == token.DEFINE && len(n.Lhs) == len(n.Rhs) {
+				for i, lhs := range n.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok {
+						decls[id.Name] = n.Rhs[i]
+					}
+				}
+			}
+		}
+		return true
+	})
+	resolve := func(value ast.Expr) ast.Expr {
+		for range 8 { // bounded: a const may name another const
+			id, ok := ast.Unparen(value).(*ast.Ident)
+			if !ok || decls[id.Name] == nil {
+				break
+			}
+			value = decls[id.Name]
+		}
+		return ast.Unparen(value)
+	}
+	// constName returns the name of a constant reference, tls.X or a
+	// dot-imported X, for the tables above.
+	constName := func(e ast.Expr) string {
+		switch e := e.(type) {
+		case *ast.SelectorExpr:
+			return e.Sel.Name
+		case *ast.Ident:
+			return e.Name
+		}
+		return ""
+	}
+	// hasMLKEM reports whether a curve list literal holds an ML-KEM group,
+	// judging each element (keyed ones too) by its resolved value.
+	hasMLKEM := func(lit *ast.CompositeLit) bool {
+		for _, elt := range lit.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				elt = kv.Value
+			}
+			if mlkemGroups[constName(resolve(elt))] {
+				return true
+			}
+		}
+		return false
+	}
+	// version evaluates a TLS version expression built from integer literals,
+	// tls.Version* constants, + - |, unary + and integer conversions, wrapped
+	// to uint16 as MaxVersion is. ok is false for anything else, and for a
+	// chain deeper than 16 steps (a name defined in terms of itself).
+	var version func(e ast.Expr, depth int) (v uint64, ok bool)
+	version = func(e ast.Expr, depth int) (uint64, bool) {
+		if depth > 16 {
+			return 0, false
+		}
+		e = resolve(e)
+		switch e := e.(type) {
+		case *ast.BasicLit:
+			v, err := strconv.ParseUint(e.Value, 0, 64)
+			return v & 0xffff, e.Kind == token.INT && err == nil
+		case *ast.UnaryExpr:
+			if e.Op == token.ADD {
+				return version(e.X, depth+1)
+			}
+			return 0, false
+		case *ast.CallExpr: // uint16(x) and other integer conversions
+			if fn, ok := e.Fun.(*ast.Ident); ok && intTypes[fn.Name] && len(e.Args) == 1 {
+				return version(e.Args[0], depth+1)
+			}
+			return 0, false
+		case *ast.BinaryExpr:
+			x, okx := version(e.X, depth+1)
+			y, oky := version(e.Y, depth+1)
+			switch {
+			case !okx || !oky:
+			case e.Op == token.ADD:
+				return (x + y) & 0xffff, true
+			case e.Op == token.SUB:
+				return (x - y) & 0xffff, true
+			case e.Op == token.OR:
+				return x | y, true
+			}
+			return 0, false
+		}
+		v, ok := tlsVersions[constName(e)]
+		return v, ok
+	}
+	// Errors name the file, line and field only: the value's source text could
+	// hold anything, and CI logs are widely readable.
+	check := func(field string, value ast.Expr) {
+		if field != "CurvePreferences" && field != "MaxVersion" {
+			return
+		}
+		line := fset.Position(value.Pos()).Line
+		value = resolve(value)
+		if field == "CurvePreferences" {
+			lit, isLit := value.(*ast.CompositeLit)
+			id, isIdent := value.(*ast.Ident)
+			switch {
+			case isIdent && id.Name == "nil":
+			case isLit && (len(lit.Elts) == 0 || hasMLKEM(lit)): // empty means the default
+			case isLit:
+				t.Errorf("%s:%d: CurvePreferences has no ML-KEM group; leave it unset or include tls.X25519MLKEM768", rel, line)
+			default:
+				t.Errorf("%s:%d: CurvePreferences is not a list literal declared in this file, so the guard cannot check it for an ML-KEM group; use one that includes tls.X25519MLKEM768", rel, line)
+			}
+		}
+		if field == "MaxVersion" {
+			switch v, ok := version(value, 0); {
+			case !ok:
+				t.Errorf("%s:%d: MaxVersion is not a constant expression the guard can evaluate; leave it unset or use tls.VersionTLS13", rel, line)
+			case v != 0 && v < tls13:
+				t.Errorf("%s:%d: MaxVersion rules out TLS 1.3 and with it the post-quantum key exchange", rel, line)
+			}
+		}
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.KeyValueExpr:
+			if id, ok := n.Key.(*ast.Ident); ok {
+				check(id.Name, n.Value)
+			}
+		case *ast.AssignStmt:
+			for i, lhs := range n.Lhs {
+				sel, ok := lhs.(*ast.SelectorExpr)
+				switch {
+				case !ok:
+				case len(n.Rhs) == len(n.Lhs):
+					check(sel.Sel.Name, n.Rhs[i])
+				case len(n.Rhs) == 1: // a, b = f(): every name takes a result of the one call
+					check(sel.Sel.Name, n.Rhs[0])
+				}
+			}
+		}
+		return true
+	})
+}
