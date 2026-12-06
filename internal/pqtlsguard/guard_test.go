@@ -386,14 +386,14 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	// the enclosing slice or map (keys too) at any depth, as in
 	// map[string][]tls.Config{"x": {{MaxVersion: v}}}.
 	inferred := map[*ast.CompositeLit]ast.Expr{}
-	// infer records typ for elt when elt is a literal with its type left out
-	// (&T elided as well); a nil typ records nothing.
+	// infer records typ for elt when elt is a literal with its type left out;
+	// for a *T typ that is T, since {...} there stands for &T{...}. Parens
+	// around the type, as in [](*tls.Config), are looked through. A nil typ
+	// records nothing.
 	infer := func(elt, typ ast.Expr) {
-		if u, ok := elt.(*ast.UnaryExpr); ok && u.Op == token.AND {
-			elt = u.X
-		}
+		typ = ast.Unparen(typ)
 		if star, ok := typ.(*ast.StarExpr); ok {
-			typ = star.X
+			typ = ast.Unparen(star.X)
 		}
 		if lit, ok := elt.(*ast.CompositeLit); ok && lit.Type == nil && typ != nil {
 			inferred[lit] = typ
