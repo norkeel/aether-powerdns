@@ -38,10 +38,6 @@ var mlkemGroups = map[string]bool{
 	"X25519MLKEM768": true, "SecP256r1MLKEM768": true, "SecP384r1MLKEM1024": true,
 }
 
-// narrowTypes wrap differently from MaxVersion's uint16, so a name declared
-// with one of them is left unresolved.
-var narrowTypes = map[string]bool{"int8": true, "uint8": true, "byte": true, "int16": true}
-
 // intTypes are the conversions version looks through, as in uint16(x).
 var intTypes = map[string]bool{
 	"int": true, "int32": true, "int64": true,
@@ -189,7 +185,21 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.ValueSpec:
-			if typ, ok := n.Type.(*ast.Ident); ok && narrowTypes[typ.Name] {
+			// Only declarations whose type is known to be safe are kept: a
+			// narrower or named integer type (uint8, type small uint8) wraps
+			// differently from the uint16 arithmetic below, so such names stay
+			// unresolved. Curve lists and tls.CurveID values are kept.
+			switch typ := n.Type.(type) {
+			case nil, *ast.ArrayType:
+			case *ast.Ident:
+				if !intTypes[typ.Name] && typ.Name != "CurveID" {
+					return true
+				}
+			case *ast.SelectorExpr:
+				if typ.Sel.Name != "CurveID" {
+					return true
+				}
+			default:
 				return true
 			}
 			if len(n.Names) == len(n.Values) {
