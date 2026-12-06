@@ -168,7 +168,9 @@ func TestSourceKeepsMLKEM(t *testing.T) {
 //
 // It is a syntax-only scan by design, with no type checking: names resolve to
 // a declaration in the same file by name alone (no scopes, no later
-// reassignment). A literal counts as a tls.Config by its written type (or its
+// reassignment), and a name that is also a parameter, a range variable, a
+// multi-value assignment or a narrow-typed var anywhere in the file stays
+// unresolved. A literal counts as a tls.Config by its written type (or its
 // enclosing slice or map's, when elided); assignments are matched by field
 // name only. That is enough to catch an opt-out written in a normal way; the
 // handshake test and code review cover the rest.
@@ -182,6 +184,9 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	// Consts and vars declared in this file (var, const and :=), so that
 	// "MaxVersion: maxTLS" is judged by what maxTLS holds, not by its name.
 	decls := map[string]ast.Expr{}
+	// Names with any declaration that cannot be judged stay unresolved, even
+	// if another declaration of the same name elsewhere in the file could be.
+	unresolvable := map[string]bool{}
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.ValueSpec:
@@ -189,29 +194,51 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 			// narrower or named integer type (uint8, type small uint8) wraps
 			// differently from the uint16 arithmetic below, so such names stay
 			// unresolved. Curve lists and tls.CurveID values are kept.
+			safe := len(n.Names) == len(n.Values)
 			switch typ := n.Type.(type) {
 			case nil, *ast.ArrayType:
 			case *ast.Ident:
-				if !intTypes[typ.Name] && typ.Name != "CurveID" {
-					return true
-				}
+				safe = safe && (intTypes[typ.Name] || typ.Name == "CurveID")
 			case *ast.SelectorExpr:
-				if typ.Sel.Name != "CurveID" {
-					return true
-				}
+				safe = safe && typ.Sel.Name == "CurveID"
 			default:
-				return true
+				safe = false
 			}
-			if len(n.Names) == len(n.Values) {
-				for i, name := range n.Names {
+			for i, name := range n.Names {
+				if safe {
 					decls[name.Name] = n.Values[i]
+				} else {
+					unresolvable[name.Name] = true
 				}
 			}
 		case *ast.AssignStmt:
-			if n.Tok == token.DEFINE && len(n.Lhs) == len(n.Rhs) {
+			if n.Tok == token.DEFINE {
 				for i, lhs := range n.Lhs {
 					if id, ok := lhs.(*ast.Ident); ok {
-						decls[id.Name] = n.Rhs[i]
+						if len(n.Lhs) == len(n.Rhs) {
+							decls[id.Name] = n.Rhs[i]
+						} else {
+							unresolvable[id.Name] = true
+						}
+					}
+				}
+			}
+		case *ast.RangeStmt:
+			if n.Tok == token.DEFINE {
+				for _, e := range []ast.Expr{n.Key, n.Value} {
+					if id, ok := e.(*ast.Ident); ok {
+						unresolvable[id.Name] = true
+					}
+				}
+			}
+		case *ast.FuncType:
+			for _, list := range []*ast.FieldList{n.Params, n.Results} {
+				if list == nil {
+					continue
+				}
+				for _, field := range list.List {
+					for _, name := range field.Names {
+						unresolvable[name.Name] = true
 					}
 				}
 			}
@@ -221,7 +248,7 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	resolve := func(value ast.Expr) ast.Expr {
 		for range 8 { // bounded: a const may name another const
 			id, ok := ast.Unparen(value).(*ast.Ident)
-			if !ok || decls[id.Name] == nil {
+			if !ok || unresolvable[id.Name] || decls[id.Name] == nil {
 				break
 			}
 			value = decls[id.Name]
