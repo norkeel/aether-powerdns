@@ -7,15 +7,18 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"maps"
 	"math/big"
 	"net"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -33,10 +36,16 @@ var tlsVersions = map[string]uint64{
 	"VersionTLS12": 0x0303, "VersionTLS13": 0x0304,
 }
 
-// mlkemGroups are crypto/tls's post-quantum hybrid CurveIDs.
-var mlkemGroups = map[string]bool{
-	"X25519MLKEM768": true, "SecP256r1MLKEM768": true, "SecP384r1MLKEM1024": true,
-}
+// mlkemGroup is the post-quantum hybrid CurveID a CurvePreferences list must
+// hold. SecP256r1MLKEM768 and SecP384r1MLKEM1024 do not count: a list only
+// filters the default groups, and those two leave the defaults under
+// tlssecpmlkem=0 or any pre-1.26 default, which this guard does not ban, so
+// a list holding only those and classical curves can end up classical.
+const mlkemGroup = "X25519MLKEM768"
+
+// fipsOnlyImport is the BoringCrypto package whose import restricts
+// crypto/tls to P-256, P-384 and P-521, dropping every ML-KEM group.
+const fipsOnlyImport = "crypto/tls/fipsonly"
 
 // intTypes are the conversions version looks through, as in uint16(x).
 var intTypes = map[string]bool{
@@ -100,8 +109,9 @@ func TestDefaultHandshakeUsesMLKEM(t *testing.T) {
 
 // TestSourceKeepsMLKEM scans the module for opt-outs the handshake test
 // cannot see: //go:debug lines in main packages (tlsmlkem=0 or a pre-1.24
-// default=), GODEBUG in Dockerfiles and manifests, and tls.Configs that pin
-// curves without ML-KEM or cap the version below TLS 1.3.
+// default=), GODEBUG in Dockerfiles and manifests, imports of
+// crypto/tls/fipsonly, and tls.Configs that pin curves without ML-KEM or cap
+// the version below TLS 1.3.
 func TestSourceKeepsMLKEM(t *testing.T) {
 	self, err := os.Getwd()
 	if err != nil {
@@ -121,6 +131,9 @@ func TestSourceKeepsMLKEM(t *testing.T) {
 
 	fset := token.NewFileSet()
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) { // removed mid-walk, as editor swap files are
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -137,6 +150,9 @@ func TestSourceKeepsMLKEM(t *testing.T) {
 			return nil
 		}
 		src, err := os.ReadFile(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -152,7 +168,13 @@ func TestSourceKeepsMLKEM(t *testing.T) {
 				t.Errorf("%s sets GODEBUG %s, which rolls defaults back to before Go 1.24 and turns off the post-quantum TLS key exchange", rel, m[0])
 			}
 		}
-		if strings.HasSuffix(path, ".go") && !strings.HasSuffix(path, "_test.go") &&
+		isGo := strings.HasSuffix(path, ".go")
+		// No byte prefilter: an import path may be spelled with escapes, as in
+		// "crypto/tls/fipsonl\x79", which only unquoting sees through.
+		if isGo && importsFIPSOnly(fset, rel, src) {
+			t.Errorf("%s imports %s, which restricts TLS to non-post-quantum key exchanges", rel, fipsOnlyImport)
+		}
+		if isGo && !strings.HasSuffix(path, "_test.go") &&
 			(bytes.Contains(src, []byte("CurvePreferences")) || bytes.Contains(src, []byte("MaxVersion"))) {
 			checkTLSFields(t, fset, rel, src)
 		}
@@ -163,17 +185,40 @@ func TestSourceKeepsMLKEM(t *testing.T) {
 	}
 }
 
+// importsFIPSOnly reports whether a Go file imports crypto/tls/fipsonly,
+// with its path written as either kind of string literal, escapes included.
+// A file that does not parse is judged by the imports read before the error.
+func importsFIPSOnly(fset *token.FileSet, rel string, src []byte) bool {
+	file, _ := parser.ParseFile(fset, rel, src, parser.ImportsOnly)
+	if file == nil {
+		return false
+	}
+	for _, imp := range file.Imports {
+		if path, err := strconv.Unquote(imp.Path.Value); err == nil && path == fipsOnlyImport {
+			return true
+		}
+	}
+	return false
+}
+
 // checkTLSFields flags CurvePreferences without an ML-KEM group and
 // MaxVersion below TLS 1.3, in composite literals and assignments alike.
 //
 // It is a syntax-only scan by design, with no type checking: names resolve to
-// a declaration in the same file by name alone (no scopes, no later
-// reassignment), and a name (even VersionTLS13 or nil) that is also a parameter, a range variable, a
-// multi-value assignment or a narrow-typed var anywhere in the file stays
-// unresolved. A literal counts as a tls.Config by its written type (or its
-// enclosing slice or map's, when elided); assignments are matched by field
-// name only. That is enough to catch an opt-out written in a normal way; the
-// handshake test and code review cover the rest.
+// a declaration in the same file by name alone, with no scopes. A name (even
+// VersionTLS13 or nil) that is also a parameter or receiver, a range
+// variable, a multi-value assignment or a narrow-typed var, that is assigned
+// to, incremented or has its address taken, whose elements are written
+// (directly, by copy or append, or through a name it was copied to or from),
+// or that is declared twice with different values, anywhere in the file,
+// stays unresolved. A literal counts as a tls.Config by its written type (or
+// its enclosing slice or map's, when elided); an assignment x.F = v is
+// matched by field name only, and counts as a tls.Config field whenever the
+// file imports crypto/tls. Other writes to x.F (x.F++, &x.F, range, copy,
+// append, element writes) leave it a value the guard cannot evaluate. A slice
+// passed to a function, or stored in a struct or container, may still have
+// its elements rewritten there unseen. That is enough to catch an opt-out
+// written in a normal way; the handshake test and code review cover the rest.
 func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	t.Helper()
 	file, err := parser.ParseFile(fset, rel, src, parser.SkipObjectResolution)
@@ -181,12 +226,119 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		t.Error(err)
 		return
 	}
+	// The names crypto/tls is imported under in this file; "." is a dot import.
+	tlsNames := map[string]bool{}
+	for _, imp := range file.Imports {
+		if path, err := strconv.Unquote(imp.Path.Value); err == nil && path == "crypto/tls" {
+			if imp.Name == nil {
+				tlsNames["tls"] = true
+			} else {
+				tlsNames[imp.Name.Name] = true
+			}
+		}
+	}
+	// deref looks through parens and one pointer, as in (*T) or *(T).
+	deref := func(e ast.Expr) ast.Expr {
+		e = ast.Unparen(e)
+		if star, ok := e.(*ast.StarExpr); ok {
+			e = ast.Unparen(star.X)
+		}
+		return e
+	}
+	// isTLSConfig reports whether a written type is tls.Config or *tls.Config.
+	isTLSConfig := func(typ ast.Expr) bool {
+		switch typ := deref(typ).(type) {
+		case *ast.SelectorExpr:
+			pkg, ok := typ.X.(*ast.Ident)
+			return ok && tlsNames[pkg.Name] && typ.Sel.Name == "Config"
+		case *ast.Ident:
+			return tlsNames["."] && typ.Name == "Config"
+		}
+		return false
+	}
 	// Consts and vars declared in this file (var, const and :=), so that
 	// "MaxVersion: maxTLS" is judged by what maxTLS holds, not by its name.
 	decls := map[string]ast.Expr{}
-	// Names with any declaration that cannot be judged stay unresolved, even
-	// if another declaration of the same name elsewhere in the file could be.
+	// Names the guard cannot judge stay unresolved, wherever else in the file
+	// they are declared: parameters, results and receivers, range variables,
+	// multi-value and narrow-typed declarations, names written after their
+	// declaration, and names declared twice with different values.
 	unresolvable := map[string]bool{}
+	tf := fset.File(file.Pos())
+	// text is an expression's source, to tell repeated declarations apart.
+	text := func(e ast.Expr) []byte {
+		return src[tf.Offset(e.Pos()):tf.Offset(e.End())]
+	}
+	// declare records what name holds. Without scopes the guard cannot tell
+	// which of two declarations with different values (in two functions,
+	// say) a use refers to, so such a name stays unresolved.
+	declare := func(name string, value ast.Expr) {
+		if prev, ok := decls[name]; ok && !unresolvable[name] && !bytes.Equal(text(prev), text(value)) {
+			unresolvable[name] = true
+		}
+		decls[name] = value
+	}
+	// params leaves parameter, result and receiver names unresolved.
+	params := func(list *ast.FieldList) {
+		if list == nil {
+			return
+		}
+		for _, field := range list.List {
+			for _, name := range field.Names {
+				unresolvable[name.Name] = true
+			}
+		}
+	}
+	// target returns the name an expression writes to, looking through parens,
+	// indexing, slicing and dereference, as in curves[0], curves[:1][0] or
+	// (*p)[0]; elem is true when only its elements are written.
+	target := func(e ast.Expr) (id *ast.Ident, elem bool) {
+		for {
+			switch x := ast.Unparen(e).(type) {
+			case *ast.IndexExpr:
+				e, elem = x.X, true
+			case *ast.SliceExpr:
+				e, elem = x.X, true
+			case *ast.StarExpr:
+				e, elem = x.X, true
+			case *ast.Ident:
+				return x, elem
+			default:
+				return nil, elem
+			}
+		}
+	}
+	// elemWritten holds the names whose elements are written (curves[0] = x,
+	// copy(curves, x), append(curves[:0], x)). A slice shares its elements
+	// with every name it was copied from, as recorded in aliasOf, so once the
+	// walk below is done those are left unresolved too.
+	elemWritten := map[string]bool{}
+	aliasOf := map[string][]string{}
+	// alias records that name may share the elements of value, as in
+	// alias := curves or alias = curves[1:].
+	alias := func(name string, value ast.Expr) {
+		for {
+			switch x := ast.Unparen(value).(type) {
+			case *ast.SliceExpr:
+				value = x.X
+				continue
+			case *ast.Ident:
+				aliasOf[name] = append(aliasOf[name], x.Name)
+			}
+			return
+		}
+	}
+	// written leaves a name unresolved once it, or an element of it, is
+	// written after its declaration; elems says the call writes elements
+	// even when e is the bare name, as copy(curves, x) does.
+	written := func(e ast.Expr, elems bool) {
+		if id, elem := target(e); id != nil {
+			unresolvable[id.Name] = true
+			if elem || elems {
+				elemWritten[id.Name] = true
+			}
+		}
+	}
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.ValueSpec:
@@ -205,46 +357,70 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 				safe = false
 			}
 			for i, name := range n.Names {
+				if len(n.Names) == len(n.Values) {
+					alias(name.Name, n.Values[i])
+				}
 				if safe {
-					decls[name.Name] = n.Values[i]
+					declare(name.Name, n.Values[i])
 				} else {
 					unresolvable[name.Name] = true
 				}
 			}
 		case *ast.AssignStmt:
-			if n.Tok == token.DEFINE {
+			if len(n.Lhs) == len(n.Rhs) {
 				for i, lhs := range n.Lhs {
-					if id, ok := lhs.(*ast.Ident); ok {
-						if len(n.Lhs) == len(n.Rhs) {
-							decls[id.Name] = n.Rhs[i]
-						} else {
-							unresolvable[id.Name] = true
-						}
+					if id, ok := ast.Unparen(lhs).(*ast.Ident); ok {
+						alias(id.Name, n.Rhs[i])
 					}
 				}
 			}
-		case *ast.RangeStmt:
-			if n.Tok == token.DEFINE {
-				for _, e := range []ast.Expr{n.Key, n.Value} {
-					if id, ok := e.(*ast.Ident); ok {
+			if n.Tok != token.DEFINE {
+				for _, lhs := range n.Lhs {
+					written(lhs, false)
+				}
+				break
+			}
+			for i, lhs := range n.Lhs {
+				if id, ok := lhs.(*ast.Ident); ok {
+					if len(n.Lhs) == len(n.Rhs) {
+						declare(id.Name, n.Rhs[i])
+					} else {
 						unresolvable[id.Name] = true
 					}
 				}
 			}
-		case *ast.FuncType:
-			for _, list := range []*ast.FieldList{n.Params, n.Results} {
-				if list == nil {
-					continue
-				}
-				for _, field := range list.List {
-					for _, name := range field.Names {
-						unresolvable[name.Name] = true
-					}
-				}
+		case *ast.IncDecStmt:
+			written(n.X, false)
+		case *ast.UnaryExpr:
+			if n.Op == token.AND { // may be written through the pointer
+				written(n.X, false)
 			}
+		case *ast.CallExpr:
+			// copy writes its first argument's elements, and append may write
+			// into its first argument's backing array.
+			if fn, ok := n.Fun.(*ast.Ident); ok && (fn.Name == "copy" || fn.Name == "append") && len(n.Args) > 0 {
+				written(n.Args[0], true)
+			}
+		case *ast.RangeStmt:
+			written(n.Key, false)
+			written(n.Value, false)
+		case *ast.FuncDecl:
+			params(n.Recv)
+		case *ast.FuncType:
+			params(n.Params)
+			params(n.Results)
 		}
 		return true
 	})
+	for queue := slices.Collect(maps.Keys(elemWritten)); len(queue) > 0; queue = queue[1:] {
+		for _, from := range aliasOf[queue[0]] {
+			if !elemWritten[from] {
+				elemWritten[from] = true
+				unresolvable[from] = true
+				queue = append(queue, from)
+			}
+		}
+	}
 	resolve := func(value ast.Expr) ast.Expr {
 		for range 8 { // bounded: a const may name another const
 			id, ok := ast.Unparen(value).(*ast.Ident)
@@ -261,13 +437,19 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		return ast.Unparen(value)
 	}
 	// constName returns the name of a constant reference, tls.X or a
-	// dot-imported X, for the tables above.
+	// dot-imported X, for the tables above. Anything else, such as other.X or
+	// an X declared in another file of the package, may hold any value and
+	// gets "".
 	constName := func(e ast.Expr) string {
 		switch e := e.(type) {
 		case *ast.SelectorExpr:
-			return e.Sel.Name
+			if pkg, ok := e.X.(*ast.Ident); ok && tlsNames[pkg.Name] {
+				return e.Sel.Name
+			}
 		case *ast.Ident:
-			return e.Name
+			if tlsNames["."] {
+				return e.Name
+			}
 		}
 		return ""
 	}
@@ -278,7 +460,7 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 			if kv, ok := elt.(*ast.KeyValueExpr); ok {
 				elt = kv.Value
 			}
-			if mlkemGroups[constName(resolve(elt))] {
+			if constName(resolve(elt)) == mlkemGroup {
 				return true
 			}
 		}
@@ -327,9 +509,10 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	}
 	// Errors name the file, line and field only: the value's source text could
 	// hold anything, and CI logs are widely readable.
-	// inConfig is true for a field of a tls.Config literal; there a
-	// MaxVersion the guard cannot evaluate fails, elsewhere the field may
-	// belong to an unrelated type and only a known pre-1.3 value fails.
+	// inConfig is true for a field of a tls.Config literal, and for x.F = v
+	// in a file that imports crypto/tls; there a MaxVersion the guard cannot
+	// evaluate fails, elsewhere the field may belong to an unrelated type and
+	// only a known pre-1.3 value fails.
 	check := func(field string, value ast.Expr, inConfig bool) {
 		if field != "CurvePreferences" && field != "MaxVersion" {
 			return
@@ -357,31 +540,6 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 			}
 		}
 	}
-	// The names crypto/tls is imported under in this file; "." is a dot import.
-	tlsNames := map[string]bool{}
-	for _, imp := range file.Imports {
-		if path, err := strconv.Unquote(imp.Path.Value); err == nil && path == "crypto/tls" {
-			if imp.Name == nil {
-				tlsNames["tls"] = true
-			} else {
-				tlsNames[imp.Name.Name] = true
-			}
-		}
-	}
-	// isTLSConfig reports whether a written type is tls.Config or *tls.Config.
-	isTLSConfig := func(typ ast.Expr) bool {
-		if star, ok := typ.(*ast.StarExpr); ok {
-			typ = star.X
-		}
-		switch typ := typ.(type) {
-		case *ast.SelectorExpr:
-			pkg, ok := typ.X.(*ast.Ident)
-			return ok && tlsNames[pkg.Name] && typ.Sel.Name == "Config"
-		case *ast.Ident:
-			return tlsNames["."] && typ.Name == "Config"
-		}
-		return false
-	}
 	// inferred holds the type of literals whose type is left out, taken from
 	// the enclosing slice or map (keys too) at any depth, as in
 	// map[string][]tls.Config{"x": {{MaxVersion: v}}}.
@@ -391,12 +549,35 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	// around the type, as in [](*tls.Config), are looked through. A nil typ
 	// records nothing.
 	infer := func(elt, typ ast.Expr) {
-		typ = ast.Unparen(typ)
-		if star, ok := typ.(*ast.StarExpr); ok {
-			typ = ast.Unparen(star.X)
-		}
+		typ = deref(typ)
 		if lit, ok := elt.(*ast.CompositeLit); ok && lit.Type == nil && typ != nil {
 			inferred[lit] = typ
+		}
+	}
+	// field returns the field an expression writes, looking through parens,
+	// indexing and slicing, as in x.CurvePreferences[0]; whole is false when
+	// only its elements are written.
+	field := func(e ast.Expr) (sel *ast.SelectorExpr, whole bool) {
+		whole = true
+		for {
+			switch x := ast.Unparen(e).(type) {
+			case *ast.IndexExpr:
+				e, whole = x.X, false
+			case *ast.SliceExpr:
+				e, whole = x.X, false
+			case *ast.SelectorExpr:
+				return x, whole
+			default:
+				return nil, whole
+			}
+		}
+	}
+	// fieldWritten checks a field written in a way that leaves its value one
+	// the guard cannot evaluate: x.F++, &x.F, for _, x.F = range, copy(x.F, v)
+	// and element writes such as x.CurvePreferences[0] = v.
+	fieldWritten := func(e ast.Expr) {
+		if sel, _ := field(e); sel != nil {
+			check(sel.Sel.Name, &ast.BadExpr{From: e.Pos(), To: e.End()}, len(tlsNames) > 0)
 		}
 	}
 	ast.Inspect(file, func(n ast.Node) bool {
@@ -430,14 +611,42 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 			}
 		case *ast.AssignStmt:
 			for i, lhs := range n.Lhs {
-				sel, ok := lhs.(*ast.SelectorExpr)
-				switch {
-				case !ok:
-				case len(n.Rhs) == len(n.Lhs):
-					check(sel.Sel.Name, n.Rhs[i], false)
-				case len(n.Rhs) == 1: // a, b = f(): every name takes a result of the one call
-					check(sel.Sel.Name, n.Rhs[0], false)
+				sel, whole := field(lhs)
+				if sel == nil {
+					continue
 				}
+				if !whole {
+					fieldWritten(lhs)
+					continue
+				}
+				var value ast.Expr
+				switch {
+				case len(n.Rhs) == len(n.Lhs):
+					value = n.Rhs[i]
+				case len(n.Rhs) == 1: // a, b = f(): every name takes a result of the one call
+					value = n.Rhs[0]
+				default:
+					continue
+				}
+				if n.Tok != token.ASSIGN {
+					// x.F op= v: the new value depends on the old one, so it
+					// is one the guard cannot evaluate.
+					value = &ast.BadExpr{From: value.Pos(), To: value.End()}
+				}
+				check(sel.Sel.Name, value, len(tlsNames) > 0)
+			}
+		case *ast.IncDecStmt:
+			fieldWritten(n.X)
+		case *ast.UnaryExpr:
+			if n.Op == token.AND { // may be written through the pointer
+				fieldWritten(n.X)
+			}
+		case *ast.RangeStmt: // for _, x.F = range: a key or value is nil when left out
+			fieldWritten(n.Key)
+			fieldWritten(n.Value)
+		case *ast.CallExpr:
+			if fn, ok := n.Fun.(*ast.Ident); ok && (fn.Name == "copy" || fn.Name == "append") && len(n.Args) > 0 {
+				fieldWritten(n.Args[0])
 			}
 		}
 		return true
