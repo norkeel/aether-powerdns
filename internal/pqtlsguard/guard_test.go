@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -219,23 +220,32 @@ func importsFIPSOnly(fset *token.FileSet, rel string, src []byte) bool {
 // VersionTLS13 or nil) that is also a parameter or receiver, a range
 // variable, a multi-value assignment or a narrow-typed var, that is assigned
 // to, incremented or has its address taken, whose elements may be written
-// (directly, by copy or append, by any call it is given to as an argument or
-// receiver but len or cap, or through a name it was copied to or from), or
-// that is declared twice with different values, anywhere in the file, stays
-// unresolved; copy's source, append's added elements and an indexed element
-// such as curves[0] are only read. A constant spelled through a crypto/tls
-// import name that is also a local somewhere in the file is not trusted. A
-// literal counts as a tls.Config by its written type (or its enclosing slice
-// or map's, when elided); a write to x.F is matched by field name only, and
-// counts as a tls.Config field when the file imports crypto/tls or x is a
-// TLSConfig or TLSClientConfig field. There, writes the guard cannot
-// evaluate (op=, x.F++, &x.F, range, copy, append, element writes, passing
+// (directly, by copy or append, by any call it is given to as an argument,
+// receiver or method value but len or cap, or through a name it was copied to
+// or from), or that is declared twice with different values, anywhere in the
+// file, stays unresolved; copy's source, append's added elements and an
+// indexed element such as curves[0] are only read, and a selector on a name
+// only ever bound to a list of an unnamed type, which has no methods, is
+// another variable's. A constant spelled through a crypto/tls import name
+// that is also a local somewhere in the file is not trusted, nor are string,
+// len, cap, copy, append, the integer conversions and a var's CurveID or
+// integer type where the file declares its own (a method or a func type's
+// parameter declares nothing). A literal counts as a tls.Config by its
+// written type (or its enclosing slice or map's, when elided); a write to
+// x.F is matched by field name only, and counts as a tls.Config field when
+// the file imports crypto/tls or x is a TLSConfig or TLSClientConfig field or
+// a name one was copied or cloned to, directly or through other names. There,
+// writes the guard cannot evaluate (op=, x.F++, &x.F, range, passing
 // x.CurvePreferences to a call as above, or sharing it with a name whose
 // elements are then written) fail; elsewhere, as in an API type's generated
-// deep copy, they pass. A []string literal is never a curve list. A list
-// stored in a struct or container, or returned from a function, may still
-// have its elements rewritten unseen. That is enough to catch an opt-out
-// written in a normal way; the handshake test and code review cover the rest.
+// deep copy, they pass. Element writes (x.CurvePreferences[0] = v, ++ or
+// &x.CurvePreferences[0]), copy into x.CurvePreferences and append to a
+// slice of it fail in any file. A []string literal, or one holding a string
+// literal, is never a curve list, and a string literal is never a version. A
+// list stored in a struct or container, or returned from a function, may
+// still have its elements rewritten unseen. That is enough to catch an
+// opt-out written in a normal way; the handshake test and code review cover
+// the rest.
 func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	t.Helper()
 	file, err := parser.ParseFile(fset, rel, src, parser.SkipObjectResolution)
@@ -244,12 +254,14 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		return
 	}
 	// The names crypto/tls is imported under in this file; "." is a dot import.
+	// A blank import names nothing the file could spell a type or constant
+	// through, so it is left out.
 	tlsNames := map[string]bool{}
 	for _, imp := range file.Imports {
 		if path, err := strconv.Unquote(imp.Path.Value); err == nil && path == "crypto/tls" {
 			if imp.Name == nil {
 				tlsNames["tls"] = true
-			} else {
+			} else if imp.Name.Name != "_" {
 				tlsNames[imp.Name.Name] = true
 			}
 		}
@@ -261,6 +273,83 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 			e = ast.Unparen(star.X)
 		}
 		return e
+	}
+	// redeclared holds every name this file declares, at any scope, so that a
+	// predeclared one it relies on (string, len, cap, copy, append, uint16)
+	// is only trusted where the file leaves it alone: type string =
+	// tls.CurveID makes []string a curve list, and a local len may rewrite
+	// its argument. One declared in another file of the package is not seen.
+	// A method's name, reached only through a selector, and the parameter
+	// names of a func type or interface method, as in type hook func(copy
+	// []byte), declare nothing in scope and so are left out.
+	redeclared := map[string]bool{}
+	ast.Inspect(file, func(n ast.Node) bool {
+		var names []*ast.Ident
+		var lists []*ast.FieldList
+		switch n := n.(type) {
+		case *ast.TypeSpec:
+			names, lists = []*ast.Ident{n.Name}, []*ast.FieldList{n.TypeParams}
+		case *ast.FuncDecl:
+			if n.Recv == nil {
+				names = []*ast.Ident{n.Name}
+			} else if len(n.Recv.List) > 0 {
+				// A generic receiver's type parameters, as in func (l
+				// List[T]) m().
+				switch typ := deref(n.Recv.List[0].Type).(type) {
+				case *ast.IndexExpr:
+					if id, ok := typ.Index.(*ast.Ident); ok {
+						names = append(names, id)
+					}
+				case *ast.IndexListExpr:
+					for _, e := range typ.Indices {
+						if id, ok := e.(*ast.Ident); ok {
+							names = append(names, id)
+						}
+					}
+				}
+			}
+			lists = []*ast.FieldList{n.Recv, n.Type.TypeParams, n.Type.Params, n.Type.Results}
+		case *ast.FuncLit:
+			lists = []*ast.FieldList{n.Type.Params, n.Type.Results}
+		case *ast.ValueSpec:
+			names = n.Names
+		case *ast.AssignStmt:
+			if n.Tok == token.DEFINE {
+				for _, lhs := range n.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok {
+						names = append(names, id)
+					}
+				}
+			}
+		case *ast.RangeStmt:
+			if n.Tok == token.DEFINE {
+				for _, e := range []ast.Expr{n.Key, n.Value} {
+					if id, ok := e.(*ast.Ident); ok {
+						names = append(names, id)
+					}
+				}
+			}
+		}
+		for _, list := range lists {
+			if list != nil {
+				for _, f := range list.List {
+					names = append(names, f.Names...)
+				}
+			}
+		}
+		for _, id := range names {
+			redeclared[id.Name] = true
+		}
+		return true
+	})
+	// builtin reports whether e names the predeclared function or type name,
+	// not a declaration of this file's.
+	builtin := func(e ast.Expr, names ...string) (string, bool) {
+		id, ok := ast.Unparen(e).(*ast.Ident)
+		if !ok || redeclared[id.Name] || !slices.Contains(names, id.Name) {
+			return "", false
+		}
+		return id.Name, true
 	}
 	// isTLSConfig reports whether a written type is tls.Config or *tls.Config.
 	isTLSConfig := func(typ ast.Expr) bool {
@@ -334,16 +423,49 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	// fieldAlias holds the names that share a CurvePreferences field's
 	// elements, and passed the names given to a call that may rewrite them.
 	fieldAlias := map[string][]*ast.SelectorExpr{}
-	var passed []string
+	passed := map[string]bool{}
+	// tlsCfgNames holds the names a TLSConfig or TLSClientConfig field was
+	// copied or cloned to, directly or through other names, as in cfg :=
+	// srv.TLSConfig, c := cfg or cfg := srv.TLSConfig.Clone(), so that
+	// cfg.MaxVersion = v is judged as a tls.Config field too. A pointer to
+	// the field, as in an API type's generated deep copy's in, out :=
+	// &in.TLSConfig, &out.TLSConfig, is not one.
+	tlsCfgNames := map[string]bool{}
+	// selected holds the names a selector is taken on, as in curves.pin() or
+	// f := curves.pin, and methods the names that may hold a named type's
+	// value and so have methods: a list of an unnamed type, as in c :=
+	// []tls.CurveID{...} or c := cfg.CurvePreferences, has none, so a
+	// selector on such a name, as in c.Name, is another variable's (there
+	// are no scopes) and does not give the list to a method.
+	selected := map[string]bool{}
+	methods := map[string]bool{}
+	// unnamed reports whether value is a list of an unnamed type: a []T or
+	// [N]T literal or a CurvePreferences field, sliced or not.
+	unnamed := func(value ast.Expr) bool {
+		for {
+			switch x := ast.Unparen(value).(type) {
+			case *ast.SliceExpr:
+				value = x.X
+			case *ast.CompositeLit:
+				_, ok := x.Type.(*ast.ArrayType)
+				return ok
+			case *ast.SelectorExpr:
+				return x.Sel.Name == "CurvePreferences"
+			default:
+				return false
+			}
+		}
+	}
 	// writable returns the arguments whose elements a call may rewrite: none
 	// for len and cap, the first for copy and append (copy's source and
 	// append's added elements are only read), and every one for any other
-	// call. An indexed element, as in f(curves[0]), is passed by value and so
-	// is left out.
+	// call, the builtins' names included where this file declares its own.
+	// An indexed element, as in f(curves[0]), is passed by value and so is
+	// left out.
 	writable := func(call *ast.CallExpr) []ast.Expr {
 		args := call.Args
-		if fn, ok := ast.Unparen(call.Fun).(*ast.Ident); ok {
-			switch fn.Name {
+		if name, ok := builtin(call.Fun, "len", "cap", "copy", "append"); ok {
+			switch name {
 			case "len", "cap":
 				return nil
 			case "copy", "append":
@@ -367,20 +489,31 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		case *ast.SliceExpr:
 			alias(name, x.X)
 		case *ast.UnaryExpr: // p := &curves
+			// &x.TLSConfig points at the field; it is no tls.Config.
+			if sel, ok := ast.Unparen(x.X).(*ast.SelectorExpr); ok && (sel.Sel.Name == "TLSConfig" || sel.Sel.Name == "TLSClientConfig") {
+				return
+			}
 			alias(name, x.X)
 		case *ast.StarExpr: // c := *p
 			alias(name, x.X)
 		case *ast.TypeAssertExpr: // c := box.([]tls.CurveID)
 			alias(name, x.X)
 		case *ast.CallExpr: // a conversion, []tls.CurveID(curves), or a call that may return its argument
+			// cfg := srv.TLSConfig.Clone() holds a tls.Config too.
+			if fn, ok := ast.Unparen(x.Fun).(*ast.SelectorExpr); ok && fn.Sel.Name == "Clone" {
+				alias(name, fn.X)
+			}
 			for _, arg := range writable(x) {
 				alias(name, arg)
 			}
 		case *ast.Ident:
 			aliasOf[name] = append(aliasOf[name], x.Name)
-		case *ast.SelectorExpr: // c := cfg.CurvePreferences
-			if x.Sel.Name == "CurvePreferences" {
+		case *ast.SelectorExpr: // c := cfg.CurvePreferences, or cfg := srv.TLSConfig
+			switch x.Sel.Name {
+			case "CurvePreferences":
 				fieldAlias[name] = append(fieldAlias[name], x)
+			case "TLSConfig", "TLSClientConfig":
+				tlsCfgNames[name] = true
 			}
 		}
 	}
@@ -402,18 +535,30 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 			// narrower or named integer type (uint8, type small uint8) wraps
 			// differently from the uint16 arithmetic below, so such names stay
 			// unresolved. Curve lists and tls.CurveID values are kept.
+			// A type of this file's, such as type CurveID uint16 with a
+			// pointer method, is not trusted by its name either.
 			safe := len(n.Names) == len(n.Values)
+			typed := false
 			switch typ := n.Type.(type) {
 			case nil, *ast.ArrayType:
 			case *ast.Ident:
-				safe = safe && (intTypes[typ.Name] || typ.Name == "CurveID")
+				safe = safe && (intTypes[typ.Name] || typ.Name == "CurveID") && !redeclared[typ.Name]
+				typed = true
 			case *ast.SelectorExpr:
 				safe = safe && typ.Sel.Name == "CurveID"
+				typed = true
 			default:
 				safe = false
+				typed = true
 			}
 			for i, name := range n.Names {
+				if typed {
+					methods[name.Name] = true
+				}
 				if len(n.Names) == len(n.Values) {
+					if !unnamed(n.Values[i]) {
+						methods[name.Name] = true
+					}
 					alias(name.Name, n.Values[i])
 				}
 				if safe {
@@ -426,6 +571,9 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 			if len(n.Lhs) == len(n.Rhs) {
 				for i, lhs := range n.Lhs {
 					if id, ok := ast.Unparen(lhs).(*ast.Ident); ok {
+						if !unnamed(n.Rhs[i]) {
+							methods[id.Name] = true
+						}
 						alias(id.Name, n.Rhs[i])
 					}
 				}
@@ -459,16 +607,17 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 			}
 			for _, arg := range writable(n) {
 				if id, _ := target(arg); id != nil {
-					passed = append(passed, id.Name)
+					passed[id.Name] = true
 				}
 			}
-			// A method's receiver is given to the call too, as in
-			// curves.pin() on a named list type.
-			if fn, ok := ast.Unparen(n.Fun).(*ast.SelectorExpr); ok {
-				if _, isElem := ast.Unparen(fn.X).(*ast.IndexExpr); !isElem {
-					if id, _ := target(fn.X); id != nil {
-						passed = append(passed, id.Name)
-					}
+		case *ast.SelectorExpr:
+			// A method's receiver is given to the method, as in curves.pin()
+			// on a named list type, or bound for a later call by a method
+			// value, as in f := curves.pin or sync.OnceFunc(curves.pin).
+			// Only a name that may have methods counts; see selected.
+			if _, isElem := ast.Unparen(n.X).(*ast.IndexExpr); !isElem {
+				if id, _ := target(n.X); id != nil {
+					selected[id.Name] = true
 				}
 			}
 		case *ast.RangeStmt:
@@ -482,20 +631,44 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		}
 		return true
 	})
+	for name := range selected {
+		if methods[name] {
+			passed[name] = true
+		}
+	}
+	// A name copied from one that holds a tls.Config holds it too, as in c
+	// := cfg after cfg := srv.TLSConfig, whichever comes first in the file.
+	for grew := true; grew; {
+		grew = false
+		for name, froms := range aliasOf {
+			if !tlsCfgNames[name] && slices.ContainsFunc(froms, func(from string) bool { return tlsCfgNames[from] }) {
+				tlsCfgNames[name] = true
+				grew = true
+			}
+		}
+	}
 	// tlsField reports whether a write to x.F is judged as a tls.Config
 	// field: in a file that imports crypto/tls, even where a local shadows
 	// the package name, and anywhere through a TLSConfig or TLSClientConfig
-	// field, as in srv.TLSConfig.MaxVersion = v on an http.Server. Elsewhere
-	// x may be an unrelated type, such as an API type with a MaxVersion or
-	// CurvePreferences field and its generated deep copy, so only a known
-	// pre-1.3 version or a list literal without ML-KEM fails there.
+	// field, as in srv.TLSConfig.MaxVersion = v or (*srv.TLSConfig).MaxVersion
+	// = v on an http.Server, or through a name one was copied or cloned to
+	// (see tlsCfgNames). Elsewhere x
+	// may be an unrelated type, such as an API type with a MaxVersion or
+	// CurvePreferences field and its generated deep copy, so a MaxVersion
+	// fails there only when it is a known pre-1.3 version, and writes the
+	// guard cannot evaluate pass, except in-place list writes (see
+	// fieldWritten); a CurvePreferences set to anything but nil
+	// or a list literal with ML-KEM (or of strings) still fails everywhere.
 	importsTLS := len(tlsNames) > 0
 	tlsField := func(sel *ast.SelectorExpr) bool {
 		var parent string
-		switch x := ast.Unparen(sel.X).(type) {
+		switch x := deref(sel.X).(type) {
 		case *ast.SelectorExpr:
 			parent = x.Sel.Name
 		case *ast.Ident:
+			if tlsCfgNames[x.Name] {
+				return true
+			}
 			parent = x.Name
 		}
 		return importsTLS || parent == "TLSConfig" || parent == "TLSClientConfig"
@@ -533,19 +706,33 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	}
 	// A list given to a call, directly or through a name copied from it, may
 	// have its elements rewritten there.
-	for _, name := range passed {
+	for name := range passed {
 		if listLike(name) {
 			elemWritten[name] = true
 			unresolvable[name] = true
 		}
 	}
+	// Only a list shares its elements: nil, or a version, given to the call a
+	// written list came from, as in b := append([]byte(nil), src...), is
+	// left alone. A name that is not listLike has nothing listLike upstream.
 	for queue := slices.Collect(maps.Keys(elemWritten)); len(queue) > 0; queue = queue[1:] {
 		for _, from := range aliasOf[queue[0]] {
-			if !elemWritten[from] {
+			if !elemWritten[from] && listLike(from) {
 				elemWritten[from] = true
 				unresolvable[from] = true
 				queue = append(queue, from)
 			}
+		}
+	}
+	// errorf reports each distinct error once: a write may be seen twice, as
+	// in cfg.CurvePreferences = slices.Delete(cfg.CurvePreferences, 0, 1),
+	// both an assignment and a call given the field.
+	reported := map[string]bool{}
+	errorf := func(format string, args ...any) {
+		t.Helper()
+		if msg := fmt.Sprintf(format, args...); !reported[msg] {
+			reported[msg] = true
+			t.Error(msg)
 		}
 	}
 	// Every place a written name took a CurvePreferences field from, in line
@@ -562,7 +749,7 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	}
 	slices.Sort(shared)
 	for _, line := range slices.Compact(shared) {
-		t.Errorf("%s:%d: CurvePreferences is shared with a name whose elements are written, so the guard cannot check it for an ML-KEM group", rel, line)
+		errorf("%s:%d: CurvePreferences is shared with a name whose elements are written, so the guard cannot check it for an ML-KEM group", rel, line)
 	}
 	resolve := func(value ast.Expr) ast.Expr {
 		for range 8 { // bounded: a const may name another const
@@ -629,7 +816,7 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 			}
 			return 0, false
 		case *ast.CallExpr: // uint16(x) and other integer conversions
-			if fn, ok := e.Fun.(*ast.Ident); ok && intTypes[fn.Name] && len(e.Args) == 1 {
+			if fn, ok := e.Fun.(*ast.Ident); ok && intTypes[fn.Name] && !redeclared[fn.Name] && len(e.Args) == 1 {
 				return version(e.Args[0], depth+1)
 			}
 			return 0, false
@@ -650,21 +837,39 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		v, ok := tlsVersions[constName(e)]
 		return v, ok
 	}
+	// isStringLit reports whether e is a string literal, which neither a
+	// version nor a CurveID can be, whatever the names around it mean.
+	isStringLit := func(e ast.Expr) bool {
+		lit, ok := ast.Unparen(e).(*ast.BasicLit)
+		return ok && lit.Kind == token.STRING
+	}
+	// notCurves reports whether a list literal cannot be a curve list: its
+	// written type is []string (where the file leaves string alone), or it
+	// holds a string literal, as an API type's list of a named string type
+	// may.
+	notCurves := func(lit *ast.CompositeLit) bool {
+		if arr, ok := lit.Type.(*ast.ArrayType); ok {
+			if _, ok := builtin(arr.Elt, "string"); ok {
+				return true
+			}
+		}
+		for _, elt := range lit.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				elt = kv.Value
+			}
+			if isStringLit(elt) {
+				return true
+			}
+		}
+		return false
+	}
 	// Errors name the file, line and field only: the value's source text could
 	// hold anything, and CI logs are widely readable.
 	// inConfig is true for a field of a tls.Config literal, and for x.F = v
 	// where tlsField says so; there a MaxVersion the guard cannot
 	// evaluate fails, elsewhere the field may belong to an unrelated type and
-	// only a known pre-1.3 value fails.
-	// isStrings reports whether a written list type is []string, which no
-	// tls.Config field holds.
-	isStrings := func(typ ast.Expr) bool {
-		if arr, ok := typ.(*ast.ArrayType); ok {
-			elt, ok := ast.Unparen(arr.Elt).(*ast.Ident)
-			return ok && elt.Name == "string"
-		}
-		return false
-	}
+	// only a known pre-1.3 value fails. A string literal is another type's
+	// field everywhere.
 	check := func(field string, value ast.Expr, inConfig bool) {
 		if field != "CurvePreferences" && field != "MaxVersion" {
 			return
@@ -677,19 +882,20 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 			switch {
 			case isIdent && id.Name == "nil":
 			case isLit && (len(lit.Elts) == 0 || hasMLKEM(lit)): // empty means the default
-			case isLit && isStrings(lit.Type): // another type's field, as in an API type's default
+			case isLit && notCurves(lit): // another type's field, as in an API type's default
 			case isLit:
-				t.Errorf("%s:%d: CurvePreferences has no ML-KEM group; leave it unset or include tls.X25519MLKEM768%s", rel, line, shadowNote)
+				errorf("%s:%d: CurvePreferences has no ML-KEM group; leave it unset or include tls.X25519MLKEM768%s", rel, line, shadowNote)
 			default:
-				t.Errorf("%s:%d: CurvePreferences is not a list literal declared in this file, so the guard cannot check it for an ML-KEM group; use one that includes tls.X25519MLKEM768", rel, line)
+				errorf("%s:%d: CurvePreferences is not a list literal declared in this file, so the guard cannot check it for an ML-KEM group; use one that includes tls.X25519MLKEM768", rel, line)
 			}
 		}
 		if field == "MaxVersion" {
 			switch v, ok := version(value, 0); {
+			case isStringLit(value): // another type's field, as in an API type's TLS spec
 			case !ok && inConfig:
-				t.Errorf("%s:%d: MaxVersion is not a constant expression the guard can evaluate; leave it unset or use tls.VersionTLS13%s", rel, line, shadowNote)
+				errorf("%s:%d: MaxVersion is not a constant expression the guard can evaluate; leave it unset or use tls.VersionTLS13%s", rel, line, shadowNote)
 			case ok && v != 0 && v < tls13:
-				t.Errorf("%s:%d: MaxVersion rules out TLS 1.3 and with it the post-quantum key exchange", rel, line)
+				errorf("%s:%d: MaxVersion rules out TLS 1.3 and with it the post-quantum key exchange", rel, line)
 			}
 		}
 	}
@@ -727,12 +933,23 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	}
 	// fieldWritten fails a field written in a way that leaves its value one
 	// the guard cannot evaluate: x.F op= v, x.F++, &x.F, for _, x.F = range,
-	// copy(x.F, v) and element writes such as x.CurvePreferences[0] = v,
-	// where tlsField says x.F is judged as a tls.Config field.
-	fieldWritten := func(e ast.Expr) {
-		if sel, _ := field(e); sel != nil && tlsField(sel) {
+	// passing x.CurvePreferences to a call, copy(x.F, v), append(x.F[:k], v)
+	// and element writes such as x.CurvePreferences[0] = v,
+	// x.CurvePreferences[0]++ or &x.CurvePreferences[0]. The last three
+	// rewrite a list in place, which no API type's generated code does, so
+	// always is set for them; the rest fail where tlsField says x.F is a
+	// tls.Config field. append(x.F, v) writes only past x.F's end.
+	fieldWritten := func(e ast.Expr, always bool) {
+		if sel, _ := field(e); sel != nil && (always || tlsField(sel)) {
 			check(sel.Sel.Name, &ast.BadExpr{From: e.Pos(), To: e.End()}, true)
 		}
+	}
+	// element reports whether e writes only an element of a field, as in
+	// x.CurvePreferences[0]; outside a call's arguments nothing else that
+	// field looks through, such as a slice, can be written.
+	element := func(e ast.Expr) bool {
+		_, whole := field(e)
+		return !whole
 	}
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch n := n.(type) {
@@ -772,7 +989,7 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 				if !whole || n.Tok != token.ASSIGN {
 					// Element writes, and x.F op= v whose new value depends
 					// on the old one.
-					fieldWritten(lhs)
+					fieldWritten(lhs, !whole)
 					continue
 				}
 				var value ast.Expr
@@ -787,20 +1004,24 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 				check(sel.Sel.Name, value, tlsField(sel))
 			}
 		case *ast.IncDecStmt:
-			fieldWritten(n.X)
+			fieldWritten(n.X, element(n.X))
 		case *ast.UnaryExpr:
 			if n.Op == token.AND { // may be written through the pointer
-				fieldWritten(n.X)
+				fieldWritten(n.X, element(n.X))
 			}
 		case *ast.RangeStmt: // for _, x.F = range: a key or value is nil when left out
-			fieldWritten(n.Key)
-			fieldWritten(n.Value)
+			fieldWritten(n.Key, element(n.Key))
+			fieldWritten(n.Value, element(n.Value))
 		case *ast.CallExpr:
 			// A call may rewrite a curve list's elements; a version is
-			// passed by value.
+			// passed by value. copy rewrites its destination in place, and
+			// append the elements past a slice of the field, as in
+			// append(x.CurvePreferences[:0], v).
+			name, isBuiltin := builtin(n.Fun, "copy", "append")
 			for _, arg := range writable(n) {
 				if sel, _ := field(arg); sel != nil && sel.Sel.Name == "CurvePreferences" {
-					fieldWritten(arg)
+					_, sliced := ast.Unparen(arg).(*ast.SliceExpr)
+					fieldWritten(arg, isBuiltin && (name == "copy" || sliced))
 				}
 			}
 		}
