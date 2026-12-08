@@ -445,6 +445,10 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	text := func(e ast.Expr) []byte {
 		return src[tf.Offset(e.Pos()):tf.Offset(e.End())]
 	}
+	// declared holds every value a name is declared with, in file order:
+	// decls keeps only the last, and a name declared alike in two functions
+	// is judged by the declaration in scope where it is used (see check).
+	declared := map[string][]ast.Expr{}
 	// declare records what name holds. Without scopes the guard cannot tell
 	// which of two declarations with different values (in two functions,
 	// say) a use refers to, so such a name stays unresolved.
@@ -453,6 +457,7 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 			unresolvable[name] = true
 		}
 		decls[name] = value
+		declared[name] = append(declared[name], value)
 	}
 	// params leaves parameter, result and receiver names unresolved.
 	params := func(list *ast.FieldList) {
@@ -591,7 +596,8 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	// sharesFresh reports whether append to a fresh slice may return that
 	// slice itself, still sharing s's elements: append(s[:n:n]) and
 	// append(s[:n:n], xs...) with xs empty add nothing. A slice of no
-	// capacity, as in s[:0:0], reaches none of s's elements either way.
+	// capacity, as in s[:0:0], reaches none of s's elements either way, and
+	// a list literal with elements, as in xs = []T{v}, is never empty.
 	sharesFresh := func(call *ast.CallExpr) bool {
 		if len(call.Args) == 0 || !fresh(call.Args[0]) {
 			return false
@@ -599,7 +605,14 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		if lit, ok := ast.Unparen(ast.Unparen(call.Args[0]).(*ast.SliceExpr).Max).(*ast.BasicLit); ok && lit.Value == "0" {
 			return false
 		}
-		return len(call.Args) == 1 || call.Ellipsis.IsValid()
+		switch {
+		case len(call.Args) == 1:
+			return true
+		case !call.Ellipsis.IsValid():
+			return false
+		}
+		lit, isLit := ast.Unparen(call.Args[len(call.Args)-1]).(*ast.CompositeLit)
+		return !isLit || len(lit.Elts) == 0
 	}
 	// writable returns the arguments whose elements a call may rewrite: none
 	// for len and cap or for append to a fresh slice, the first for copy and
@@ -1046,13 +1059,14 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	// judged as a pointer only where its declaration may be in scope, in the
 	// same top-level declaration or at package level: v := &s.Max in another
 	// function is another variable's, and the v written may be a
-	// package-level uint16 of another file.
+	// package-level uint16 of another file. A name declared alike in several
+	// functions counts where any of those declarations is in scope.
 	check := func(field string, value ast.Expr, inConfig bool) {
 		if field != "CurvePreferences" && field != "MaxVersion" {
 			return
 		}
 		line := fset.Position(value.Pos()).Line
-		use := value.Pos()
+		use, orig := value.Pos(), value
 		value = resolve(value)
 		if field == "CurvePreferences" {
 			lit, isLit := value.(*ast.CompositeLit)
@@ -1069,9 +1083,26 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		}
 		if field == "MaxVersion" {
 			addr, isAddr := value.(*ast.UnaryExpr)
-			if isAddr && !pkgValues[addr] {
-				s := declSpan(addr.Pos())
-				isAddr = s.from <= use && use < s.to
+			if isAddr {
+				// The declarations the pointer comes from: the value itself
+				// when written in place, otherwise every declaration of the
+				// last name resolve followed (all alike, or it would not
+				// resolve).
+				from := []ast.Expr{addr}
+				for e, i := ast.Unparen(orig), 0; i < 8; i++ {
+					id, ok := e.(*ast.Ident)
+					if !ok || decls[id.Name] == nil {
+						break
+					}
+					from, e = declared[id.Name], ast.Unparen(decls[id.Name])
+				}
+				isAddr = slices.ContainsFunc(from, func(v ast.Expr) bool {
+					if pkgValues[ast.Unparen(v)] {
+						return true
+					}
+					s := declSpan(v.Pos())
+					return s.from <= use && use < s.to
+				})
 			}
 			switch v, ok := version(value, 0); {
 			case isStringLit(value): // another type's field, as in an API type's TLS spec
