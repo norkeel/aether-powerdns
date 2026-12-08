@@ -381,6 +381,37 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		}
 		return false
 	}
+	// declSpan returns the span of the top-level declaration pos is in, where
+	// a local declared at pos is in scope.
+	declSpan := func(pos token.Pos) span {
+		i, found := slices.BinarySearchFunc(file.Decls, pos, func(d ast.Decl, p token.Pos) int {
+			switch {
+			case d.End() <= p:
+				return -1
+			case p < d.Pos():
+				return 1
+			}
+			return 0
+		})
+		if !found {
+			return span{file.FileStart, file.FileEnd}
+		}
+		return span{file.Decls[i].Pos(), file.Decls[i].End()}
+	}
+	// pkgValues holds the values of package-level vars and consts, which are
+	// in scope in the whole file.
+	pkgValues := map[ast.Expr]bool{}
+	for _, decl := range file.Decls {
+		if gen, ok := decl.(*ast.GenDecl); ok {
+			for _, spec := range gen.Specs {
+				if vs, ok := spec.(*ast.ValueSpec); ok {
+					for _, v := range vs.Values {
+						pkgValues[ast.Unparen(v)] = true
+					}
+				}
+			}
+		}
+	}
 	// builtin reports whether e names the predeclared function or type name,
 	// not a declaration of this file's.
 	builtin := func(e ast.Expr, names ...string) (string, bool) {
@@ -465,7 +496,7 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	passed := map[string]bool{}
 	// tlsCfgNames holds the names a TLSConfig or TLSClientConfig field was
 	// copied or cloned to, directly or through other names (tlsCopies), as
-	// in cfg := srv.TLSConfig, c := cfg, c := *cfg or cfg :=
+	// in cfg := srv.TLSConfig, c := cfg, c := *cfg, p := &c or cfg :=
 	// srv.TLSConfig.Clone(), so that cfg.MaxVersion = v is judged as a
 	// tls.Config field too. A pointer to the field, as in an API type's
 	// generated deep copy's in, out := &in.TLSConfig, &out.TLSConfig, is not
@@ -478,6 +509,10 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		switch x := ast.Unparen(value).(type) {
 		case *ast.StarExpr:
 			tlsCopy(name, x.X)
+		case *ast.UnaryExpr: // p := &cfg, but not &in.TLSConfig (see above)
+			if _, isField := ast.Unparen(x.X).(*ast.SelectorExpr); x.Op == token.AND && !isField {
+				tlsCopy(name, x.X)
+			}
 		case *ast.CallExpr:
 			if fn, ok := ast.Unparen(x.Fun).(*ast.SelectorExpr); ok && fn.Sel.Name == "Clone" && len(x.Args) == 0 {
 				tlsCopy(name, fn.X)
@@ -498,13 +533,20 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	// are no scopes) and does not give the list to a method. A name whose
 	// type the guard does not see (a parameter, result or receiver of a
 	// named type, a range variable, one of several names a single value is
-	// unpacked into) may have methods, and once assigned (opaque and
-	// assigned), as in l = cfg.CurvePreferences, may give the list to one,
-	// as in l.pin().
+	// unpacked into) may have methods, and once assigned a value one to one
+	// where it is in scope (opaque and assigned), as in l =
+	// cfg.CurvePreferences, may give the list to one, as in l.pin(). An
+	// assignment in another function is another variable's, and one such as
+	// l, err = f() gives l nothing the guard tracks as a list.
 	selected := map[string]bool{}
 	methods := map[string]bool{}
-	opaque := map[string]bool{}
-	assigned := map[string]bool{}
+	opaque := map[string][]span{}
+	assigned := map[string][]token.Pos{}
+	// markOpaque records that name's type is not seen where a declaration
+	// at pos is in scope.
+	markOpaque := func(name string, pos token.Pos) {
+		opaque[name] = append(opaque[name], declSpan(pos))
+	}
 	// opaqueParams marks the names in a parameter, result or receiver list
 	// whose written type is a named one, as in l curveList or l L[T].
 	// Pointer, list, map, func and other unnamed types cannot be given a
@@ -517,7 +559,7 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 			switch f.Type.(type) {
 			case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr, *ast.IndexListExpr:
 				for _, name := range f.Names {
-					opaque[name.Name] = true
+					markOpaque(name.Name, list.Pos())
 				}
 			}
 		}
@@ -540,11 +582,24 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		}
 	}
 	// fresh reports whether e is a full slice expression whose length is its
-	// capacity, as in curves[:0:0] or s[:n:n]: append to it always copies
-	// into a new array, so it neither writes nor shares e's elements.
+	// capacity, as in curves[:0:0] or s[:n:n]: append to it never writes e's
+	// elements, since any element it adds goes into a new array.
 	fresh := func(e ast.Expr) bool {
 		s, ok := ast.Unparen(e).(*ast.SliceExpr)
 		return ok && s.Slice3 && s.High != nil && s.Max != nil && bytes.Equal(text(s.High), text(s.Max))
+	}
+	// sharesFresh reports whether append to a fresh slice may return that
+	// slice itself, still sharing s's elements: append(s[:n:n]) and
+	// append(s[:n:n], xs...) with xs empty add nothing. A slice of no
+	// capacity, as in s[:0:0], reaches none of s's elements either way.
+	sharesFresh := func(call *ast.CallExpr) bool {
+		if len(call.Args) == 0 || !fresh(call.Args[0]) {
+			return false
+		}
+		if lit, ok := ast.Unparen(ast.Unparen(call.Args[0]).(*ast.SliceExpr).Max).(*ast.BasicLit); ok && lit.Value == "0" {
+			return false
+		}
+		return len(call.Args) == 1 || call.Ellipsis.IsValid()
 	}
 	// writable returns the arguments whose elements a call may rewrite: none
 	// for len and cap or for append to a fresh slice, the first for copy and
@@ -575,7 +630,8 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	}
 	// alias records that name may share the elements of value, as in
 	// alias := curves, alias = curves[1:], p := &curves, c := *p,
-	// c := box.([]tls.CurveID) or b := T(curves).
+	// c := box.([]tls.CurveID), b := T(curves) or c := append(curves[:n:n],
+	// xs...) (see sharesFresh).
 	var alias func(name string, value ast.Expr)
 	alias = func(name string, value ast.Expr) {
 		switch x := ast.Unparen(value).(type) {
@@ -588,6 +644,9 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		case *ast.TypeAssertExpr: // c := box.([]tls.CurveID)
 			alias(name, x.X)
 		case *ast.CallExpr: // a conversion, []tls.CurveID(curves), or a call that may return its argument
+			if _, ok := builtin(x.Fun, "append"); ok && sharesFresh(x) {
+				alias(name, x.Args[0])
+			}
 			for _, arg := range writable(x) {
 				alias(name, arg)
 			}
@@ -638,7 +697,11 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 					methods[name.Name] = true
 				}
 				if len(n.Values) > 0 && len(n.Names) != len(n.Values) { // var a, b = f()
-					opaque[name.Name] = true
+					if pkgValues[ast.Unparen(n.Values[0])] { // a package-level var
+						opaque[name.Name] = append(opaque[name.Name], span{file.FileStart, file.FileEnd})
+					} else {
+						markOpaque(name.Name, n.Pos())
+					}
 				}
 				if len(n.Names) == len(n.Values) {
 					if !unnamed(n.Values[i]) {
@@ -667,8 +730,8 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 			}
 			if n.Tok != token.DEFINE {
 				for _, lhs := range n.Lhs {
-					if id, ok := ast.Unparen(lhs).(*ast.Ident); ok && n.Tok == token.ASSIGN {
-						assigned[id.Name] = true
+					if id, ok := ast.Unparen(lhs).(*ast.Ident); ok && n.Tok == token.ASSIGN && len(n.Lhs) == len(n.Rhs) {
+						assigned[id.Name] = append(assigned[id.Name], n.Pos())
 					}
 					written(lhs, false)
 				}
@@ -680,7 +743,7 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 						declare(id.Name, n.Rhs[i])
 					} else {
 						unresolvable[id.Name] = true
-						opaque[id.Name] = true // l, ok := m[k]
+						markOpaque(id.Name, n.Pos()) // l, ok := m[k]
 					}
 				}
 			}
@@ -718,7 +781,7 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 			if n.Tok == token.DEFINE {
 				for _, e := range []ast.Expr{n.Key, n.Value} {
 					if id, ok := e.(*ast.Ident); ok {
-						opaque[id.Name] = true
+						markOpaque(id.Name, n.Pos())
 					}
 				}
 			}
@@ -733,8 +796,10 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		}
 		return true
 	})
-	for name := range opaque {
-		if assigned[name] {
+	for name, spans := range opaque {
+		if slices.ContainsFunc(assigned[name], func(pos token.Pos) bool {
+			return slices.ContainsFunc(spans, func(s span) bool { return s.from <= pos && pos < s.to })
+		}) {
 			methods[name] = true
 		}
 	}
@@ -977,12 +1042,17 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 	// evaluate fails, elsewhere the field may belong to an unrelated type and
 	// only a known pre-1.3 value fails. A string literal is another type's
 	// field everywhere, and so is a pointer, as in tc.MaxVersion = &v on an
-	// API type's *string: tls.Config's MaxVersion is a uint16.
+	// API type's *string: tls.Config's MaxVersion is a uint16. A name is
+	// judged as a pointer only where its declaration may be in scope, in the
+	// same top-level declaration or at package level: v := &s.Max in another
+	// function is another variable's, and the v written may be a
+	// package-level uint16 of another file.
 	check := func(field string, value ast.Expr, inConfig bool) {
 		if field != "CurvePreferences" && field != "MaxVersion" {
 			return
 		}
 		line := fset.Position(value.Pos()).Line
+		use := value.Pos()
 		value = resolve(value)
 		if field == "CurvePreferences" {
 			lit, isLit := value.(*ast.CompositeLit)
@@ -999,6 +1069,10 @@ func checkTLSFields(t *testing.T, fset *token.FileSet, rel string, src []byte) {
 		}
 		if field == "MaxVersion" {
 			addr, isAddr := value.(*ast.UnaryExpr)
+			if isAddr && !pkgValues[addr] {
+				s := declSpan(addr.Pos())
+				isAddr = s.from <= use && use < s.to
+			}
 			switch v, ok := version(value, 0); {
 			case isStringLit(value): // another type's field, as in an API type's TLS spec
 			case isAddr && addr.Op == token.AND: // the same, held by pointer
