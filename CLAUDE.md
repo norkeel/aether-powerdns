@@ -38,7 +38,7 @@ Run a single test: `go test ./internal/controller/... -run TestName`.
 
 `make deploy` is for ad-hoc clusters only. The dev mgmt cluster is
 ArgoCD-managed: the `powerdns-operator` app (aether-infra
-`clusters/mgmt/apps/powerdns-operator.yaml`) pins a git TAG as
+`clusters/overlays/dev/apps/powerdns-operator.yaml`) pins a git TAG as
 `targetRevision` AND a kustomize image override — release = tag `vX.Y.Z`
 (build workflow publishes `ghcr.io/...:vX.Y.Z`) → bump BOTH fields in one
 aether-infra PR → hard-refresh `aether-apps` (the app-of-apps owns the
@@ -48,7 +48,7 @@ digest via `spec.image` in aether-infra's `powerdns-server` manifests.
 
 ## Architecture
 
-Single CRD `PowerDNSServer` (group `dns.aetherplatform.cloud/v1alpha1`)
+`PowerDNSServer` (group `dns.aetherplatform.cloud/v1alpha1`)
 drives a phase-based reconciler in `internal/controller`:
 
 ```
@@ -99,7 +99,8 @@ Default: `powerdns/pdns-auth-51` (floating tag — rolls forward on patch
 releases). Pin a digest in `spec.image` if you need reproducibility.
 
 The schema-init Job uses an init container running the pdns image to
-**copy the bundled schema** from `/usr/share/doc/pdns/schema.pgsql.sql`,
+**copy the bundled schema** from `/usr/local/share/doc/pdns/schema.pgsql.sql`
+(falling back to `/usr/share/doc/pdns/` for older images),
 then a `postgres:16-alpine` container runs `psql -f`. We deliberately do
 not vendor the schema — letting the image own it means the schema always
 matches the running PowerDNS version.
@@ -259,7 +260,8 @@ admin/scrape paths.
 
 ## Conventions
 
-- Resource names follow `aether-*` and use `app.kubernetes.io/managed-by:
+- Generated resource names derive from the CR name (`<name>-config`,
+  `-api`, `-dns`, `-backend`, `-pg`, …) and carry `app.kubernetes.io/managed-by:
   aether-powerdns` so they're easy to find/grep.
 - All owned resources go through `ensureOwned` so they GC with the parent.
 - The CNPG `Cluster` is owned by the `PowerDNSServer` (controller ref) so
@@ -272,9 +274,8 @@ admin/scrape paths.
   are **hand-maintained**. When adding a field, edit both — `go vet ./...`
   catches deepcopy gaps for slice/map/pointer fields, but won't catch
   CRD-vs-types drift.
-- Module path `github.com/plane-shift/aether-powerdns`, repo lives at
-  `plane-shift/aether-powerdns` on GitHub (per the org convention shared
-  with `aether-operator`).
+- Module path `github.com/plane-shift/aether-powerdns` (old org, like
+  `aether-operator`); the repo is `norkeel/aether-powerdns` on GitHub.
 - Tests: controller-runtime fake client (`WithStatusSubresource` for any
   status writer; `WithIndex` extractors MUST mirror SetupWithManager's or
   watches silently miss), `pdnsfake_test.go` in-memory PowerDNS (fault
@@ -349,8 +350,8 @@ replicas - 1`. No PDB when `replicas <= 1`. `spec.podDisruptionBudget.
 minAvailable` is validated: must be ≥ 1 and < replicas (equal-to-replicas
 blocks all voluntary disruptions and is rejected).
 
-**PowerDNS readiness probe** (added alongside DNSDist): pdns pods now use an
-`exec` probe (`pdns_control rping`) instead of a plain TCP check. Confirms
+**PowerDNS readiness probe**: pdns pods use an
+`exec` probe (`pdns_control rping`), which confirms
 the control socket is live, not just the port. Liveness stays TCP.
 
 ## Out of scope (do not add without asking)
@@ -361,7 +362,7 @@ the control socket is live, not just the port. Liveness stays TCP.
 - MySQL backend — the field is reserved (`backend.type=mysql`) but the
   reconciler rejects it. Don't wire it in without confirming the user
   still wants it; Postgres-via-CNPG matches the rest of the Aether stack.
-- **DNSDist is now IN scope** (see `## DNSDist` above). The following
+- **DNSDist** is in scope (see `## DNSDist` above). The following
   dnsdist capabilities are deferred — do not add without asking:
   - **Proxy-protocol client IP preservation** — dnsdist can forward the
     original client IP to PowerDNS via PROXY protocol, but that requires
